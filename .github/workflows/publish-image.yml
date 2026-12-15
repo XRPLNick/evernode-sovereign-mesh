@@ -21,13 +21,20 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Run cryptographic & HotPocket BFT contract unit tests
-        run: node --test tests/sovereign-mesh.test.mjs
-      - name: Syntax check container, contract, and CLI scripts
+      - name: Run cryptographic, SDK, adapter & HotPocket BFT contract unit tests
+        run: node --test tests/*.test.mjs
+      - name: Syntax check SDK, adapters, container, contract, CLI, scripts & examples
         run: |
-          for f in container/*.mjs contract/*.js contract/*.cjs cli/*.mjs; do
+          set -e
+          for f in sdk/*.mjs sdk/*.cjs adapters/*.mjs adapters/*.cjs container/*.mjs contract/*.js contract/*.cjs cli/*.mjs scripts/*.mjs examples/*/*.cjs; do
             node --check "$f"
           done
+      - name: Validate reference mesh.json manifests and custom apps
+        run: |
+          node cli/sovereign-mesh.mjs validate --config mesh.json
+          node cli/sovereign-mesh.mjs validate --config examples/flagship-6chain/mesh.json
+          node cli/sovereign-mesh.mjs validate --config examples/flagship-5chain/mesh.json
+          node cli/sovereign-mesh.mjs validate --config examples/eth-midnight-guard/mesh.json
 
   build-and-push:
     needs: test

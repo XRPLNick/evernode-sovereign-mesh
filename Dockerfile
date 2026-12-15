@@ -1,15 +1,18 @@
-# Evernode Sovereign Mesh — Multi-Chain Validating BFT Coordinator
+# Evernode Sovereign Mesh v2.0 — Modular Programmable Multi-Chain BFT Platform
 #
-# Co-locates inside every Evernode Sashimono container:
-#   1. Evernode HotPocket Core (hpcore, hpfs, hpws) for 3-node BFT consensus + encrypted NPL
+# Co-locates inside every Evernode Sashimono container (daemons started ONLY for chains enabled in mesh.json):
+#   1. Evernode HotPocket Core (hpcore, hpfs, hpws) for N-node BFT consensus + encrypted NPL
 #   2. Official Bitcoin Core v28.1 (bitcoind + bitcoin-cli) for real P2P PoW + UTXO validation
-#   3. Official IOG Cardano Mithril Client (mithril-client) for live SPO STM certificate verification
-#   4. Cryptographic Stellar XDR SHA-256, Midnight SCALE Blake2b-256, & Xahau UNL Quorum verifiers
-#   5. Live "Consensus X-Ray" Web Dashboard + 2-of-3 Ed25519 Cross-Chain Settlement API
+#   3. Official a16z Ethereum Helios v0.12.2 Rust Light Client (BLS12-381 Sync Committee + MPT eth_getProof)
+#   4. Official IOG Cardano Mithril Client (mithril-client) for live SPO STM certificate verification
+#   5. Cryptographic Stellar XDR SHA-256, Midnight SCALE Blake2b-256, & Xahau UNL Quorum verifiers
+#   6. Modular SDK, Pluggable Chain Adapters, Custom App Runtime & Live "Consensus X-Ray" Web Dashboard
 
 ARG SASHIMONO_IMAGE=docker.io/evernode/sashimono:hp.latest-ubt.20.04-njs.20
 ARG BITCOIN_IMAGE=docker.io/bitcoin/bitcoin:28.1
 ARG MITHRIL_IMAGE=ghcr.io/input-output-hk/mithril-client:latest
+ARG HELIOS_VERSION=0.12.2
+ARG HELIOS_SHA256=1fd773576b54040cd2c6e28d1f5b4103b0bbc22fffe77344ffea8fe9b8f108d8
 
 FROM ${SASHIMONO_IMAGE} AS sashimono
 FROM ${BITCOIN_IMAGE} AS bitcoin
@@ -29,11 +32,14 @@ RUN npm install --omit=dev --no-audit --no-fund && chmod -R a+rX /opt/sovereign-
 
 FROM docker.io/library/debian:trixie-slim AS runtime
 
+ARG HELIOS_VERSION=0.12.2
+ARG HELIOS_SHA256=1fd773576b54040cd2c6e28d1f5b4103b0bbc22fffe77344ffea8fe9b8f108d8
+
 LABEL org.opencontainers.image.title="evernode-sovereign-mesh" \
-      org.opencontainers.image.description="3-Node HotPocket BFT Multi-Chain Coordinator running independently validating Bitcoin, Cardano Mithril, Stellar, Midnight, and Xahau verifiers on Evernode" \
+      org.opencontainers.image.description="Modular Programmable HotPocket BFT Multi-Chain Platform with Bitcoin Core, Ethereum Helios v0.12.2, Cardano Mithril, Stellar, Midnight, and Xahau adapters on Evernode" \
       org.opencontainers.image.source="https://github.com/XRPLNick/evernode-sovereign-mesh" \
       org.opencontainers.image.licenses="Apache-2.0" \
-      org.opencontainers.image.version="1.0.0"
+      org.opencontainers.image.version="2.0.0"
 
 ENV DEBIAN_FRONTEND=noninteractive \
     BITCOIN_NETWORK=signet \
@@ -70,7 +76,19 @@ COPY --from=bitcoin /opt/bitcoin-28.1/bin/bitcoin-cli /usr/local/bin/bitcoin-cli
 # 3. Official IOG Cardano Mithril Client (statically linked)
 COPY --from=mithril /app/bin/mithril-client /usr/local/bin/mithril-client
 
-# 4. Contract, Supervisor, Verifiers, and Live Consensus X-Ray Dashboard
+# 4. Official a16z Ethereum Helios v0.12.2 Rust Light Client (SHA-256 verified)
+RUN set -e; \
+    curl -fsSL "https://github.com/a16z/helios/releases/download/${HELIOS_VERSION}/helios_linux_amd64.tar.gz" -o /tmp/helios.tar.gz; \
+    echo "${HELIOS_SHA256}  /tmp/helios.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/helios.tar.gz -C /tmp; \
+    install -m 0755 /tmp/helios /usr/local/bin/helios; \
+    rm -rf /tmp/helios /tmp/helios.tar.gz
+
+# 5. Modular SDK, Pluggable Adapters, Reference Examples, Contract, Supervisor & Live Consensus X-Ray Dashboard
+COPY mesh.json /opt/sovereign-mesh/mesh.json
+COPY sdk/ /opt/sovereign-mesh/sdk/
+COPY adapters/ /opt/sovereign-mesh/adapters/
+COPY examples/ /opt/sovereign-mesh/examples/
 COPY --from=contract-deps /opt/sovereign-mesh/contract /opt/sovereign-mesh/contract
 COPY --from=container-deps /opt/sovereign-mesh/container/node_modules /opt/sovereign-mesh/container/node_modules
 COPY container/package.json /opt/sovereign-mesh/container/package.json
@@ -79,15 +97,16 @@ COPY container/crypto-primitives.mjs /opt/sovereign-mesh/container/crypto-primit
 COPY container/verifiers.mjs /opt/sovereign-mesh/container/verifiers.mjs
 COPY container/supervisor.mjs /opt/sovereign-mesh/container/supervisor.mjs
 COPY container/dashboard.html /opt/sovereign-mesh/container/dashboard.html
-RUN chmod +x /opt/sovereign-mesh/container/entrypoint.sh /opt/sovereign-mesh/container/supervisor.mjs /usr/local/bin/bitcoind /usr/local/bin/bitcoin-cli /usr/local/bin/mithril-client
+RUN chmod +x /opt/sovereign-mesh/container/entrypoint.sh /opt/sovereign-mesh/container/supervisor.mjs /usr/local/bin/bitcoind /usr/local/bin/bitcoin-cli /usr/local/bin/mithril-client /usr/local/bin/helios
 
 # Verify all native binaries resolve cleanly inside Debian Trixie
 RUN set -e; \
-    for bin in /usr/local/bin/hotpocket/hpcore /usr/local/bin/hotpocket/hpfs /usr/local/bin/hotpocket/hpws /usr/local/bin/bitcoind /usr/local/bin/bitcoin-cli; do \
+    for bin in /usr/local/bin/hotpocket/hpcore /usr/local/bin/hotpocket/hpfs /usr/local/bin/hotpocket/hpws /usr/local/bin/bitcoind /usr/local/bin/bitcoin-cli /usr/local/bin/helios; do \
       echo "Checking ldd $bin"; \
       ldd "$bin" | grep -q "not found" && { ldd "$bin"; exit 1; } || true; \
     done; \
-    /usr/local/bin/mithril-client --version
+    /usr/local/bin/mithril-client --version; \
+    /usr/local/bin/helios --version
 
 EXPOSE 8080 22860 8088
 

@@ -1,18 +1,19 @@
 /**
- * Evernode Sovereign Mesh — HotPocket BFT + NPL Multi-Chain Coordination Contract
+ * Evernode Sovereign Mesh v2.0 — Programmable HotPocket BFT + NPL Multi-Chain Contract
  *
- * Executes across a 3+ node HotPocket UNL cluster on Evernode:
- *   1. In every consensus round (!ctx.readonly), each UNL validator reads its OWN local
- *      `/contract/mesh/local-chains.json` (Bitcoin P2P bitcoind, Cardano Mithril SPO STM,
- *      Stellar XDR SHA-256, Midnight SCALE Blake2b-256, Xahau UNL quorum), signs it with
+ * Executes across an N-node HotPocket UNL cluster on Evernode:
+ *   1. Loads the active declarative `mesh.json` manifest (chains, consensus threshold, deployment mode)
+ *      and optional developer-defined deterministic application (`defineMeshApp`).
+ *   2. In every consensus round (!ctx.readonly), each UNL validator reads its OWN local
+ *      `/contract/mesh/local-chains.json` (only for chains enabled in `mesh.json`), signs it with
  *      its HotPocket Ed25519 validator key, and broadcasts it over HotPocket's encrypted
  *      Node Party Line (`ctx.unl.send` / `ctx.unl.onMessage`).
- *   2. Peer NPL attestations are saved outside `contract_fs` (`/contract/mesh/peer-attestations.json`)
+ *   3. Peer NPL attestations are saved outside `contract_fs` (`/contract/mesh/peer-attestations.json`)
  *      so transient network timing jitter on NPL NEVER causes a `stateHash` fork.
- *   3. Deterministic consensus inputs (`sync_quorum` and `coordinate_intent`) carry signed
+ *   4. Deterministic consensus inputs (`sync_quorum`, `coordinate_intent`, `app_call`) carry signed
  *      validator attestations/shares; ALL UNL nodes independently verify every Ed25519 signature
- *      against `ctx.unl.list()`, enforce >=66% BFT quorum, and commit canonical sorted JSON
- *      into `mesh-consensus.json` inside `contract_fs`.
+ *      against `ctx.unl.list()`, enforce the configured BFT quorum threshold, execute custom
+ *      deterministic application logic, and commit canonical sorted JSON into `mesh-consensus.json`.
  */
 
 const fs = require("node:fs");
@@ -23,13 +24,31 @@ const {
   signWithHpKey,
   verifyWithHpPubkey,
 } = require("./crypto.cjs");
+const sdkCore = require("../sdk/core.cjs");
+const specs = require("../adapters/specs.cjs");
+
+const {
+  DEFAULT_MESH_CONFIG,
+  quorumNeeded,
+  validateMeshConfig,
+  defineMeshApp,
+} = sdkCore;
+
+const {
+  BUILTIN_CHAIN_IDS,
+  compactLocalChains,
+  getChainSpec,
+  evaluateGenericChainQuorum,
+} = specs;
 
 const MESH_LOCAL_DIR = process.env.MESH_LOCAL_DIR || "/contract/mesh";
 const LOCAL_CHAINS_FILE = path.join(MESH_LOCAL_DIR, "local-chains.json");
 const PEER_ATTESTATIONS_FILE = path.join(MESH_LOCAL_DIR, "peer-attestations.json");
+const ACTIVE_MESH_CONFIG_FILE = path.join(MESH_LOCAL_DIR, "mesh.json");
+const CUSTOM_APP_FILE = path.join(MESH_LOCAL_DIR, "custom-app.cjs");
 const HP_CFG_PATH = process.env.HP_CFG_PATH || "/contract/cfg/hp.cfg";
 
-const SUPPORTED_CHAINS = ["bitcoin", "cardano", "stellar", "midnight", "xahau"];
+const LEGACY_5_CHAINS = ["bitcoin", "cardano", "stellar", "midnight", "xahau"];
 
 function readJsonSafe(filePath, fallback = null) {
   try {
@@ -57,81 +76,83 @@ function parseContractMessage(msg) {
   return parsed;
 }
 
-function compactLocalChains(localData) {
-  const src = localData?.chains || {};
-  const out = {};
-  for (const name of SUPPORTED_CHAINS) {
-    const c = src[name];
-    if (!c) {
-      out[name] = { verified: false };
-      continue;
-    }
-    if (name === "bitcoin") {
-      out.bitcoin = {
-        verified: Boolean(c.verified),
-        network: c.network || "signet",
-        height: Number(c.height || 0),
-        headers: Number(c.headers || 0),
-        bestHash: c.bestHash || "",
-        p2pPeers: Number(c.p2pPeers || 0),
-        powValid: Boolean(c.powValid),
-        proofMethod: c.proofMethod || "bitcoind-v28.1-p2p+double-sha256-pow",
-      };
-    } else if (name === "cardano") {
-      out.cardano = {
-        verified: Boolean(c.verified),
-        network: c.network || "mainnet",
-        epoch: Number(c.epoch || 0),
-        artifactHash: c.artifactHash || "",
-        certificateHash: c.certificateHash || "",
-        signerCount: c.signerCount ?? null,
-        proofMethod: c.proofMethod || "mithril-v0.13.9-spo-stm-genesis-vk",
-      };
-    } else if (name === "stellar") {
-      out.stellar = {
-        verified: Boolean(c.verified),
-        network: c.network || "pubnet",
-        sequence: Number(c.sequence || 0),
-        hash: c.hash || "",
-        ledgerVersion: Number(c.ledgerVersion || 0),
-        quorumSources: Number(c.quorumSources || 0),
-        proofMethod: c.proofMethod || "stellar-xdr-sha256+multi-validator-quorum",
-      };
-    } else if (name === "midnight") {
-      out.midnight = {
-        verified: Boolean(c.verified),
-        network: c.network || "preview",
-        height: Number(c.height || 0),
-        finalizedHash: c.finalizedHash || "",
-        stateRoot: c.stateRoot || "",
-        quorumSources: Number(c.quorumSources || 0),
-        proofMethod: c.proofMethod || "substrate-scale-blake2b256-finality",
-      };
-    } else if (name === "xahau") {
-      out.xahau = {
-        verified: Boolean(c.verified),
-        network: c.network || "mainnet",
-        ledgerIndex: Number(c.ledgerIndex || 0),
-        ledgerHash: c.ledgerHash || "",
-        quorumSources: Number(c.quorumSources || 0),
-        proofMethod: c.proofMethod || "xahau-unl-validated-ledger-quorum",
-      };
+function loadActiveMeshConfig() {
+  const candidates = [
+    ACTIVE_MESH_CONFIG_FILE,
+    path.resolve(__dirname, "../mesh.json"),
+  ];
+  for (const p of candidates) {
+    const raw = readJsonSafe(p, null);
+    if (raw) {
+      const checked = validateMeshConfig(raw);
+      if (checked.valid && checked.config) {
+        return checked.config;
+      }
     }
   }
-  return out;
+  return DEFAULT_MESH_CONFIG;
 }
 
-function quorumNeeded(unlSize) {
-  if (unlSize <= 1) return 1;
-  return Math.ceil(unlSize * 0.66);
+const FALLBACK_APP = defineMeshApp({
+  name: "sovereign-mesh-default-app",
+  version: "2.0.0",
+  description: "Built-in deterministic fallback application",
+  initialState: { callCount: 0, records: [] },
+  actions: {
+    record_attestation(ctx) {
+      const nextCount = Number(ctx.state.callCount || 0) + 1;
+      const entry = {
+        id: nextCount,
+        note: String(ctx.params?.note || "attestation"),
+        lclSeqNo: ctx.lclSeqNo,
+        verifiedChainCount: Object.values(ctx.verifiedChains || {}).filter((c) => c?.verified).length,
+      };
+      return {
+        state: {
+          callCount: nextCount,
+          records: [entry, ...(Array.isArray(ctx.state.records) ? ctx.state.records : [])].slice(0, 20),
+        },
+        result: entry,
+        emitCertificate: true,
+      };
+    },
+  },
+});
+
+function loadActiveMeshApp(meshConfig) {
+  globalThis.__SOVEREIGN_MESH_SDK__ = sdkCore;
+  const repoRoot = path.resolve(__dirname, "..");
+  const candidates = [CUSTOM_APP_FILE];
+  if (meshConfig?.app?.entry) {
+    candidates.push(path.resolve(repoRoot, meshConfig.app.entry));
+  }
+  for (const candidate of candidates) {
+    try {
+      if (!fs.existsSync(candidate)) continue;
+      delete require.cache[candidate];
+      const mod = require(candidate);
+      const appObj = defineMeshApp(mod?.default || mod);
+      const appSha256 = sha256Hex(fs.readFileSync(candidate));
+      return { app: appObj, appPath: candidate, appSha256 };
+    } catch {
+      // fall through to next candidate
+    }
+  }
+  return { app: FALLBACK_APP, appPath: "builtin", appSha256: sha256Hex("builtin-fallback") };
 }
 
 /**
  * Pure deterministic BFT quorum evaluator over signed UNL chain attestations.
  */
-function evaluateQuorumAttestations(attestations, unlPubkeys) {
+function evaluateQuorumAttestations(attestations, unlPubkeys, options = {}) {
+  const thresholdPct = Number(options.thresholdPct ?? 66);
+  const supportedChains =
+    Array.isArray(options.chains) && options.chains.length > 0
+      ? options.chains.map((c) => String(c).trim().toLowerCase())
+      : LEGACY_5_CHAINS;
+
   const unlSet = new Set(unlPubkeys.map((k) => String(k).trim().toLowerCase()));
-  const required = quorumNeeded(unlSet.size);
+  const required = quorumNeeded(unlSet.size, thresholdPct);
   const validByNode = new Map();
 
   for (const item of Array.isArray(attestations) ? attestations : []) {
@@ -150,7 +171,7 @@ function evaluateQuorumAttestations(attestations, unlPubkeys) {
   const validSigners = [...validByNode.keys()].sort();
   const chainConsensus = {};
 
-  for (const chain of SUPPORTED_CHAINS) {
+  for (const chain of supportedChains) {
     const reports = validSigners
       .map((pk) => ({
         nodePubkey: pk,
@@ -158,111 +179,23 @@ function evaluateQuorumAttestations(attestations, unlPubkeys) {
       }))
       .filter((r) => r.data.verified === true);
 
-    if (reports.length < required) {
-      chainConsensus[chain] = {
-        quorumVerified: false,
-        verifyingNodes: reports.length,
-        requiredNodes: required,
-        signers: reports.map((r) => r.nodePubkey),
-      };
-      continue;
-    }
-
-    if (chain === "cardano") {
-      // Exact SPO certificate_hash + epoch agreement required across quorum
-      const buckets = new Map();
-      for (const r of reports) {
-        const key = `${r.data.epoch}:${r.data.certificateHash}:${r.data.artifactHash}`;
-        if (!buckets.has(key)) buckets.set(key, []);
-        buckets.get(key).push(r);
-      }
-      let winner = null;
-      for (const arr of buckets.values()) {
-        if (!winner || arr.length > winner.length) winner = arr;
-      }
-      const ok = Boolean(winner && winner.length >= required && winner[0].data.certificateHash);
-      chainConsensus.cardano = {
-        quorumVerified: ok,
-        verifyingNodes: winner ? winner.length : 0,
-        requiredNodes: required,
-        network: winner?.[0]?.data.network || "mainnet",
-        epoch: winner?.[0]?.data.epoch || 0,
-        certificateHash: winner?.[0]?.data.certificateHash || "",
-        artifactHash: winner?.[0]?.data.artifactHash || "",
-        proofMethod: winner?.[0]?.data.proofMethod || "mithril-v0.13.9-spo-stm-genesis-vk",
-        signers: (winner || []).map((r) => r.nodePubkey).sort(),
-      };
-    } else if (chain === "bitcoin") {
-      const sorted = reports.slice().sort((a, b) => Number(b.data.headers || 0) - Number(a.data.headers || 0));
-      const spread = Number(sorted[0].data.headers || 0) - Number(sorted[sorted.length - 1].data.headers || 0);
-      const ok = spread <= 4 && sorted.every((r) => r.data.powValid);
-      chainConsensus.bitcoin = {
-        quorumVerified: ok,
-        verifyingNodes: reports.length,
-        requiredNodes: required,
-        network: sorted[0].data.network || "signet",
-        height: sorted[0].data.height,
-        headers: sorted[0].data.headers,
-        bestHash: sorted[0].data.bestHash,
-        spreadHeaders: spread,
-        proofMethod: sorted[0].data.proofMethod || "bitcoind-v28.1-p2p+double-sha256-pow",
-        signers: reports.map((r) => r.nodePubkey).sort(),
-      };
-    } else if (chain === "stellar") {
-      const sorted = reports.slice().sort((a, b) => Number(b.data.sequence || 0) - Number(a.data.sequence || 0));
-      const spread = Number(sorted[0].data.sequence || 0) - Number(sorted[sorted.length - 1].data.sequence || 0);
-      chainConsensus.stellar = {
-        quorumVerified: spread <= 10,
-        verifyingNodes: reports.length,
-        requiredNodes: required,
-        network: sorted[0].data.network || "pubnet",
-        sequence: sorted[0].data.sequence,
-        hash: sorted[0].data.hash,
-        ledgerVersion: sorted[0].data.ledgerVersion,
-        spreadLedgers: spread,
-        proofMethod: sorted[0].data.proofMethod || "stellar-xdr-sha256+multi-validator-quorum",
-        signers: reports.map((r) => r.nodePubkey).sort(),
-      };
-    } else if (chain === "midnight") {
-      const sorted = reports.slice().sort((a, b) => Number(b.data.height || 0) - Number(a.data.height || 0));
-      const spread = Number(sorted[0].data.height || 0) - Number(sorted[sorted.length - 1].data.height || 0);
-      chainConsensus.midnight = {
-        quorumVerified: spread <= 10,
-        verifyingNodes: reports.length,
-        requiredNodes: required,
-        network: sorted[0].data.network || "preview",
-        height: sorted[0].data.height,
-        finalizedHash: sorted[0].data.finalizedHash,
-        stateRoot: sorted[0].data.stateRoot,
-        spreadBlocks: spread,
-        proofMethod: sorted[0].data.proofMethod || "substrate-scale-blake2b256-finality",
-        signers: reports.map((r) => r.nodePubkey).sort(),
-      };
-    } else if (chain === "xahau") {
-      const sorted = reports.slice().sort((a, b) => Number(b.data.ledgerIndex || 0) - Number(a.data.ledgerIndex || 0));
-      const spread = Number(sorted[0].data.ledgerIndex || 0) - Number(sorted[sorted.length - 1].data.ledgerIndex || 0);
-      chainConsensus.xahau = {
-        quorumVerified: spread <= 10,
-        verifyingNodes: reports.length,
-        requiredNodes: required,
-        network: sorted[0].data.network || "mainnet",
-        ledgerIndex: sorted[0].data.ledgerIndex,
-        ledgerHash: sorted[0].data.ledgerHash,
-        spreadLedgers: spread,
-        proofMethod: sorted[0].data.proofMethod || "xahau-unl-validated-ledger-quorum",
-        signers: reports.map((r) => r.nodePubkey).sort(),
-      };
-    }
+    const spec = getChainSpec(chain);
+    chainConsensus[chain] = spec
+      ? spec.evaluateQuorum(reports, required)
+      : evaluateGenericChainQuorum(reports, required);
   }
 
-  const quorumChainsVerified = SUPPORTED_CHAINS.filter((c) => chainConsensus[c]?.quorumVerified).length;
+  const quorumChainsVerified = supportedChains.filter((c) => chainConsensus[c]?.quorumVerified).length;
   return {
     unlSize: unlSet.size,
+    thresholdPct,
     requiredQuorum: required,
     validSignerCount: validSigners.length,
     validSigners,
     quorumReached: validSigners.length >= required,
     quorumChainsVerified,
+    totalChains: supportedChains.length,
+    enabledChains: supportedChains,
     chains: chainConsensus,
     validatorReports: validSigners.map((pk) => ({
       nodePubkey: pk,
@@ -274,14 +207,27 @@ function evaluateQuorumAttestations(attestations, unlPubkeys) {
 }
 
 /**
- * Pure deterministic evaluator for 2-of-3 / 3-of-3 threshold Ed25519 cross-chain intents.
+ * Pure deterministic evaluator for threshold Ed25519 cross-chain intents.
  */
-function evaluateCoordinateIntent({ intent, peerIntentSignatures, unlPubkeys, lclSeqNo, lclHash, timestamp }) {
+function evaluateCoordinateIntent({
+  intent,
+  peerIntentSignatures,
+  unlPubkeys,
+  lclSeqNo,
+  lclHash,
+  timestamp,
+  supportedChains = null,
+  thresholdPct = 66,
+}) {
   if (!intent || typeof intent !== "object" || Array.isArray(intent)) {
     return { ok: false, error: "invalid_intent" };
   }
+  const chainsList =
+    Array.isArray(supportedChains) && supportedChains.length > 0
+      ? supportedChains.map((c) => String(c).trim().toLowerCase())
+      : BUILTIN_CHAIN_IDS;
   const unlSet = new Set(unlPubkeys.map((k) => String(k).trim().toLowerCase()));
-  const required = quorumNeeded(unlSet.size);
+  const required = quorumNeeded(unlSet.size, thresholdPct);
   const canonicalIntent = {
     action: String(intent.action || "cross_chain_settlement"),
     amount: String(intent.amount || "0"),
@@ -294,8 +240,8 @@ function evaluateCoordinateIntent({ intent, peerIntentSignatures, unlPubkeys, lc
   const intentHash = sha256Hex(canonicalJson(canonicalIntent));
 
   const requiredChains = new Set();
-  if (SUPPORTED_CHAINS.includes(canonicalIntent.sourceChain)) requiredChains.add(canonicalIntent.sourceChain);
-  if (SUPPORTED_CHAINS.includes(canonicalIntent.targetChain)) requiredChains.add(canonicalIntent.targetChain);
+  if (chainsList.includes(canonicalIntent.sourceChain)) requiredChains.add(canonicalIntent.sourceChain);
+  if (chainsList.includes(canonicalIntent.targetChain)) requiredChains.add(canonicalIntent.targetChain);
 
   const validSharesByNode = new Map();
   const rejectedReasons = [];
@@ -351,7 +297,7 @@ function evaluateCoordinateIntent({ intent, peerIntentSignatures, unlPubkeys, lc
   }
 
   const verifiedChainProofs = {};
-  for (const chain of SUPPORTED_CHAINS) {
+  for (const chain of chainsList) {
     const proofs = sortedSigners
       .map((pk) => validSharesByNode.get(pk).verifiedChains?.[chain])
       .filter((c) => c && c.verified);
@@ -369,7 +315,7 @@ function evaluateCoordinateIntent({ intent, peerIntentSignatures, unlPubkeys, lc
     committedAtLclSeq: Number(lclSeqNo || 0),
     committedAtLclHash: String(lclHash || ""),
     committedAtTimestamp: Number(timestamp || 0),
-    quorumThreshold: `${sortedSigners.length}/${unlSet.size} (required >= ${required})`,
+    quorumThreshold: `${sortedSigners.length}/${unlSet.size} (required >= ${required}, ${thresholdPct}%)`,
     verifiedSignerCount: sortedSigners.length,
     unlSize: unlSet.size,
     intentHash,
@@ -384,15 +330,229 @@ function evaluateCoordinateIntent({ intent, peerIntentSignatures, unlPubkeys, lc
   return { ok: true, certificate };
 }
 
-function getDefaultConsensusState(unlPubkeys) {
+/**
+ * Pure deterministic evaluator for custom `defineMeshApp` actions executed inside HotPocket BFT.
+ */
+function evaluateAppCall({
+  app,
+  appState,
+  action,
+  params,
+  nonce,
+  peerAppSignatures,
+  unlPubkeys,
+  supportedChains = null,
+  thresholdPct = 66,
+  quorum = null,
+  lclSeqNo = 0,
+  lclHash = "",
+  timestamp = 0,
+}) {
+  if (!app || !app.actions || typeof app.actions !== "object") {
+    return { ok: false, error: "app_not_loaded" };
+  }
+  const actionName = String(action || "").trim();
+  const handler = app.actions[actionName];
+  if (typeof handler !== "function") {
+    return {
+      ok: false,
+      error: "unknown_app_action",
+      action: actionName,
+      availableActions: Object.keys(app.actions).sort(),
+    };
+  }
+
+  const chainsList =
+    Array.isArray(supportedChains) && supportedChains.length > 0
+      ? supportedChains.map((c) => String(c).trim().toLowerCase())
+      : BUILTIN_CHAIN_IDS;
+  const unlSet = new Set(unlPubkeys.map((k) => String(k).trim().toLowerCase()));
+  const required = quorumNeeded(unlSet.size, thresholdPct);
+
+  const safeParams = params && typeof params === "object" && !Array.isArray(params) ? params : {};
+  const callEnvelope = {
+    appName: app.name,
+    action: actionName,
+    nonce: String(nonce || ""),
+    params: safeParams,
+  };
+  const callHash = sha256Hex(canonicalJson(callEnvelope));
+
+  const validSharesByNode = new Map();
+  const rejectedReasons = [];
+
+  for (const share of Array.isArray(peerAppSignatures) ? peerAppSignatures : []) {
+    const pk = String(share?.nodePubkey || "").trim().toLowerCase();
+    const sig = String(share?.signature || "").trim();
+    if (!pk || !unlSet.has(pk)) {
+      rejectedReasons.push({ nodePubkey: pk || "unknown", reason: "not_in_unl" });
+      continue;
+    }
+    if (String(share.callHash || "") !== callHash) {
+      rejectedReasons.push({ nodePubkey: pk, reason: "call_hash_mismatch" });
+      continue;
+    }
+    const signable = canonicalJson({
+      callHash,
+      nodePubkey: pk,
+      verifiedChains: share.verifiedChains || {},
+    });
+    if (!verifyWithHpPubkey(signable, sig, pk)) {
+      rejectedReasons.push({ nodePubkey: pk, reason: "invalid_ed25519_signature" });
+      continue;
+    }
+    validSharesByNode.set(pk, {
+      nodePubkey: pk,
+      signature: sig,
+      verifiedChains: share.verifiedChains || {},
+    });
+  }
+
+  const sortedSigners = [...validSharesByNode.keys()].sort();
+  if (sortedSigners.length < required) {
+    return {
+      ok: false,
+      error: "quorum_not_met",
+      validSigners: sortedSigners.length,
+      requiredQuorum: required,
+      unlSize: unlSet.size,
+      rejectedReasons,
+    };
+  }
+
+  // Synthesize deterministic quorum-verified chain summaries from sorted co-signers
+  const consensusVerifiedChains = {};
+  const verifiedChainProofs = {};
+  for (const chain of chainsList) {
+    const reports = sortedSigners
+      .map((pk) => ({
+        nodePubkey: pk,
+        data: validSharesByNode.get(pk).verifiedChains?.[chain] || { verified: false },
+      }))
+      .filter((r) => r.data && r.data.verified === true);
+
+    const spec = getChainSpec(chain);
+    const evaluated = spec
+      ? spec.evaluateQuorum(reports, required)
+      : evaluateGenericChainQuorum(reports, required);
+
+    consensusVerifiedChains[chain] = {
+      ...evaluated,
+      verified: Boolean(evaluated.quorumVerified),
+    };
+    if (reports.length > 0) {
+      verifiedChainProofs[chain] = {
+        attestedBy: reports.length,
+        quorumVerified: Boolean(evaluated.quorumVerified),
+        summary: evaluated,
+      };
+    }
+  }
+
+  const clonedState = JSON.parse(
+    JSON.stringify(appState !== undefined && appState !== null ? appState : app.initialState || {})
+  );
+  const detCtx = {
+    state: clonedState,
+    params: JSON.parse(canonicalJson(safeParams)),
+    nonce: callEnvelope.nonce,
+    verifiedChains: consensusVerifiedChains,
+    quorum: quorum ? JSON.parse(canonicalJson(quorum)) : null,
+    lclSeqNo: Number(lclSeqNo || 0),
+    lclHash: String(lclHash || ""),
+    timestamp: Number(timestamp || 0),
+    signers: sortedSigners,
+    unlSize: unlSet.size,
+    requiredQuorum: required,
+    helpers: { canonicalJson, sha256Hex },
+  };
+
+  let out;
+  try {
+    out = handler(detCtx);
+  } catch (err) {
+    return {
+      ok: false,
+      error: "app_handler_threw",
+      message: err?.message || String(err),
+    };
+  }
+
+  if (out && typeof out.then === "function") {
+    return {
+      ok: false,
+      error: "async_app_handler_forbidden",
+      message: "Custom HotPocket BFT app handlers must be synchronous and deterministic.",
+    };
+  }
+  if (out && out.ok === false) {
+    return {
+      ok: false,
+      error: String(out.error || "app_rejected"),
+      details: out.details ?? null,
+    };
+  }
+
+  let nextState;
+  let result;
+  try {
+    nextState = out && out.state !== undefined ? JSON.parse(canonicalJson(out.state)) : clonedState;
+    result = out && out.result !== undefined ? JSON.parse(canonicalJson(out.result)) : {};
+  } catch (err) {
+    return {
+      ok: false,
+      error: "non_serializable_app_output",
+      message: err?.message || String(err),
+    };
+  }
+
+  const resultHash = sha256Hex(canonicalJson(result));
+  let certificate = null;
+  if (out?.emitCertificate !== false) {
+    const certificateId = sha256Hex(`${lclSeqNo}:app:${callHash}:${sortedSigners.join(",")}`).slice(0, 24);
+    certificate = {
+      type: "app_execution_certificate",
+      certificateId,
+      appName: app.name,
+      appVersion: app.version,
+      action: actionName,
+      nonce: callEnvelope.nonce,
+      callHash,
+      resultHash,
+      result,
+      committedAtLclSeq: Number(lclSeqNo || 0),
+      committedAtLclHash: String(lclHash || ""),
+      committedAtTimestamp: Number(timestamp || 0),
+      quorumThreshold: `${sortedSigners.length}/${unlSet.size} (required >= ${required}, ${thresholdPct}%)`,
+      verifiedSignerCount: sortedSigners.length,
+      unlSize: unlSet.size,
+      verifiedChainProofs,
+      validatorSignatures: sortedSigners.map((pk) => ({
+        nodePubkey: pk,
+        signature: validSharesByNode.get(pk).signature,
+      })),
+    };
+  }
+
+  return { ok: true, nextState, result, resultHash, certificate };
+}
+
+function getDefaultConsensusState(unlPubkeys, meshConfig, meshApp) {
   return {
-    version: "1.0.0",
+    version: "2.0.0",
+    meshName: meshConfig?.name || DEFAULT_MESH_CONFIG.name,
+    enabledChains: (meshConfig?.chains || BUILTIN_CHAIN_IDS).slice(),
+    thresholdPct: Number(meshConfig?.consensus?.threshold ?? 66),
     unl: unlPubkeys.slice().sort(),
     lastQuorumSyncLcl: 0,
     lastQuorumSyncTimestamp: 0,
     quorum: null,
     totalSettlements: 0,
     settlements: [],
+    appName: meshApp?.name || FALLBACK_APP.name,
+    appState: JSON.parse(JSON.stringify(meshApp?.initialState || {})),
+    totalAppCalls: 0,
+    appCertificates: [],
   };
 }
 
@@ -404,7 +564,7 @@ function readNodePrivKey(ctx) {
   return String(hpCfg?.node?.private_key || "");
 }
 
-async function runNplExchange(ctx, unlPubkeys) {
+async function runNplExchange(ctx, unlPubkeys, enabledChains) {
   const localChains = readJsonSafe(LOCAL_CHAINS_FILE, null);
   const nodePrivKey = readNodePrivKey(ctx);
   if (!localChains || !nodePrivKey || !ctx.publicKey) return;
@@ -415,7 +575,7 @@ async function runNplExchange(ctx, unlPubkeys) {
     nodePubkey: myPubkey,
     lclSeqNo: Number(ctx.lclSeqNo || 0),
     timestamp: Number(ctx.timestamp || 0),
-    chains: compactLocalChains(localChains),
+    chains: compactLocalChains(localChains, enabledChains),
   };
   const signature = signWithHpKey(canonicalJson(attestation), nodePrivKey);
   const myPacket = { type: "chain_attestation", attestation, signature };
@@ -500,6 +660,11 @@ async function runNplExchange(ctx, unlPubkeys) {
 }
 
 const sovereignMeshContract = async (ctx) => {
+  const meshConfig = loadActiveMeshConfig();
+  const { app: meshApp, appSha256 } = loadActiveMeshApp(meshConfig);
+  const enabledChains = meshConfig.chains;
+  const thresholdPct = Number(meshConfig.consensus?.threshold ?? 66);
+
   const stateFile = path.join(process.cwd(), "mesh-consensus.json");
   let unlList =
     !ctx.readonly && ctx.unl && typeof ctx.unl.list === "function"
@@ -519,14 +684,25 @@ const sovereignMeshContract = async (ctx) => {
     }
   }
 
-  // 1. Exchange signed 5-chain observations over HotPocket encrypted NPL in every consensus round
+  // 1. Exchange signed active-chain observations over HotPocket encrypted NPL in every consensus round
   if (!ctx.readonly) {
-    await runNplExchange(ctx, unlList);
+    await runNplExchange(ctx, unlList, enabledChains);
   }
 
-  if (!state) state = getDefaultConsensusState(unlList);
-  if (!ctx.readonly && unlList.length > 0) {
-    state.unl = unlList;
+  if (!state) {
+    state = getDefaultConsensusState(unlList, meshConfig, meshApp);
+  }
+  if (!ctx.readonly) {
+    if (unlList.length > 0) state.unl = unlList;
+    state.meshName = meshConfig.name;
+    state.enabledChains = enabledChains.slice();
+    state.thresholdPct = thresholdPct;
+    if (state.appState === undefined) {
+      state.appName = meshApp.name;
+      state.appState = JSON.parse(JSON.stringify(meshApp.initialState || {}));
+      state.totalAppCalls = Number(state.totalAppCalls || 0);
+      state.appCertificates = Array.isArray(state.appCertificates) ? state.appCertificates : [];
+    }
   }
   let stateDirty = false;
 
@@ -554,6 +730,19 @@ const sovereignMeshContract = async (ctx) => {
           lclHash: String(ctx.lclHash || ""),
           timestamp: Number(ctx.timestamp || 0),
           unl: unlList,
+          meshConfig: {
+            name: meshConfig.name,
+            chains: enabledChains,
+            validators: meshConfig.validators,
+            consensus: meshConfig.consensus,
+            deploymentMode: meshConfig.deployment.mode,
+          },
+          app: {
+            name: meshApp.name,
+            version: meshApp.version,
+            actions: Object.keys(meshApp.actions).sort(),
+            appSha256,
+          },
           consensusState: state,
         });
         continue;
@@ -569,7 +758,10 @@ const sovereignMeshContract = async (ctx) => {
       }
 
       if (cmd === "sync_quorum") {
-        const quorum = evaluateQuorumAttestations(req.attestations, unlList);
+        const quorum = evaluateQuorumAttestations(req.attestations, unlList, {
+          chains: enabledChains,
+          thresholdPct,
+        });
         if (!quorum.quorumReached) {
           await user.send({
             ok: false,
@@ -590,6 +782,7 @@ const sovereignMeshContract = async (ctx) => {
           cmd: "sync_quorum",
           lclSeqNo: Number(ctx.lclSeqNo || 0),
           quorumChainsVerified: quorum.quorumChainsVerified,
+          totalChains: quorum.totalChains,
           validSignerCount: quorum.validSignerCount,
           unlSize: quorum.unlSize,
         });
@@ -604,6 +797,8 @@ const sovereignMeshContract = async (ctx) => {
           lclSeqNo: ctx.lclSeqNo,
           lclHash: ctx.lclHash,
           timestamp: ctx.timestamp,
+          supportedChains: enabledChains,
+          thresholdPct,
         });
         if (!result.ok) {
           await user.send({ cmd: "coordinate_intent", ...result });
@@ -623,10 +818,52 @@ const sovereignMeshContract = async (ctx) => {
         continue;
       }
 
+      if (cmd === "app_call") {
+        const result = evaluateAppCall({
+          app: meshApp,
+          appState: state.appState,
+          action: req.action,
+          params: req.params,
+          nonce: req.nonce,
+          peerAppSignatures: req.peerAppSignatures,
+          unlPubkeys: unlList,
+          supportedChains: enabledChains,
+          thresholdPct,
+          quorum: state.quorum,
+          lclSeqNo: ctx.lclSeqNo,
+          lclHash: ctx.lclHash,
+          timestamp: ctx.timestamp,
+        });
+        if (!result.ok) {
+          await user.send({ cmd: "app_call", ...result });
+          continue;
+        }
+        state.appName = meshApp.name;
+        state.appState = result.nextState;
+        state.totalAppCalls = Number(state.totalAppCalls || 0) + 1;
+        if (result.certificate) {
+          state.appCertificates = [
+            result.certificate,
+            ...(Array.isArray(state.appCertificates) ? state.appCertificates : []),
+          ].slice(0, 25);
+        }
+        stateDirty = true;
+        await user.send({
+          ok: true,
+          cmd: "app_call",
+          appName: meshApp.name,
+          action: String(req.action),
+          result: result.result,
+          appState: state.appState,
+          certificate: result.certificate,
+        });
+        continue;
+      }
+
       await user.send({
         ok: false,
         error: "unknown_command",
-        supported: ["status", "sync_quorum", "coordinate_intent"],
+        supported: ["status", "sync_quorum", "coordinate_intent", "app_call"],
       });
     }
   }
@@ -648,7 +885,10 @@ module.exports = {
   sovereignMeshContract,
   evaluateQuorumAttestations,
   evaluateCoordinateIntent,
+  evaluateAppCall,
   parseContractMessage,
   compactLocalChains,
   quorumNeeded,
+  loadActiveMeshConfig,
+  loadActiveMeshApp,
 };

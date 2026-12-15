@@ -1,70 +1,98 @@
-# Evernode Sovereign Mesh
+# Evernode Sovereign Mesh v2.0
 
-**A 3-Node HotPocket BFT Multi-Chain Coordinator running independently validating L1 clients across Bitcoin, Cardano (Mithril), Stellar, Midnight, and Xahau — proving Evernode as the decentralized L0 coordination glue for sovereign blockchains.**
+**Independently operated, programmable multichain BFT networks on demand — powered by Evernode + HotPocket.**
 
-## What This Proves
-Every blockchain decentralized its own consensus, then put its cross-chain bridges, indexers, and relayers back onto centralized AWS servers and Infura/Blockfrost RPCs.
+Choose your blockchains, validator count, BFT consensus threshold, host security mode (`public` auto-discovery or `pinned` multi-org consortium), and custom deterministic application logic in one declarative `mesh.json` + `app.cjs` — then launch locally or deploy across Evernode Mainnet in minutes without needing to understand HotPocket, Sashimono, or Xahau plumbing.
 
-**Evernode Sovereign Mesh** deploys a **3-node HotPocket BFT UNL cluster** where **every single validator container** runs its own co-located, cryptographically verified L1 clients locally — then exchanges Ed25519-signed chain attestations over **HotPocket's encrypted Node Party Line (`ctx.unl`)** and commits **2-of-3 / 3-of-3 Threshold Multi-Signature Cross-Chain Execution Certificates** into HotPocket BFT consensus:
+---
 
-| Chain | Local Independent Verification Inside Every Node |
-| :--- | :--- |
-| **₿ Bitcoin** | Real upstream **Bitcoin Core `bitcoind` v28.1** (`-prune=550`, Signet or Mainnet) connected directly to global Bitcoin P2P peers + local 80-byte raw block header double-SHA256 & compact `nBits` PoW verification |
-| **₳ Cardano** | Real upstream **IOG `mithril-client` v0.13.9** statically linked binary verifying live **Cardano Mainnet** Stake-based Threshold Multi-signature (STM) SPO certificates directly against Cardano's hardcoded `GENESIS_VERIFICATION_KEY` |
-| **✦ Stellar** | Multi-validator Horizon cross-check + local **SHA-256 recomputation over raw binary XDR `LedgerHeader` (`header_xdr`)** |
-| **🌙 Midnight** | Multi-endpoint Substrate finalized header verification + local **SCALE header encoding & RFC-7693 32-byte `Blake2b-256` hash recomputation** verifying `stateRoot` integrity |
-| **✕ Xahau** | Independent Mainnet peers validated UNL ledger quorum verification |
+## What Makes v2.0 Different
 
-See [COMPETITIVE_ANALYSIS.md](./COMPETITIVE_ANALYSIS.md) for a full, honest architectural comparison against **Internet Computer (Chain Fusion)**, **Flare (FDC/FAssets)**, **THORChain**, **EigenLayer AVSs**, **Lit Protocol**, **Phala TEE**, and **Akash/Flux**.
+- **Declarative SDK (`mesh.json` + `defineMeshApp`):** Define `chains`, `validators`, `consensus` (`threshold`, `roundtimeMs`), `deployment.mode` (`public` vs `pinned`), and deterministic application actions in clean JS.
+- **Selective Local L1 Daemons:** Containers **only** launch heavy daemons (`bitcoind`, `helios`) and run verifiers for the exact chains enabled in `mesh.json` — e.g., an `["ethereum", "midnight", "xahau"]` network never starts `bitcoind` or `mithril-client`.
+- **Zero-Rebuild Custom App Deployment:** `sovereign-mesh deploy` delivers your `mesh.json` and `app.cjs` straight into prebuilt `ghcr.io/xrplnick/evernode-sovereign-mesh:latest` containers via the owner-signed `/mesh/bootstrap` ceremony — no custom Docker registry required.
+- **Pluggable Chain Adapter Architecture (`adapters/`):** Ships with **6 live built-in adapters** (featuring **Ethereum `a16z/helios` v0.12.2** as the first modular adapter showcase) plus `registerAdapter(...)` for custom chains.
+- **Honest Trust Boundaries & Reproducible Benchmarks:** Every trust assumption, threat model, competitor trade-off, and live cluster benchmark is documented and reproducible:
+  - [TRUST_AND_SECURITY.md](./TRUST_AND_SECURITY.md) — Exact per-chain cryptography, weak-subjectivity checkpoints, host root-access threat model (`public` vs `pinned`), and BFT determinism guarantees.
+  - [COMPETITIVE_ANALYSIS.md](./COMPETITIVE_ANALYSIS.md) — Zero-spin engineering comparison against **Tangle Blueprints**, **Chainlink CRE**, **ICP Chain Fusion**, **EigenLayer AVS**, **THORChain**, **Akash**, and **Flux**.
+  - [BENCHMARKS.md](./BENCHMARKS.md) — Empirical live 3-node container measurements (verification latency, RAM/disk footprint, HotPocket BFT finality p50/p95, and crypto ops/sec).
 
-## Architecture
+---
 
-```
-Evernode Host 1              Evernode Host 2              Evernode Host 3
-┌────────────────────┐       ┌────────────────────┐       ┌────────────────────┐
-│ bitcoind v28.1 P2P │       │ bitcoind v28.1 P2P │       │ bitcoind v28.1 P2P │
-│ mithril-client SPO │       │ mithril-client SPO │       │ mithril-client SPO │
-│ Stellar XDR SHA256 │       │ Stellar XDR SHA256 │       │ Stellar XDR SHA256 │
-│ Midnight Blake2b   │       │ Midnight Blake2b   │       │ Midnight Blake2b   │
-│ Xahau UNL Quorum   │       │ Xahau UNL Quorum   │       │ Xahau UNL Quorum   │
-│        ▼           │       │        ▼           │       │        ▼           │
-│ hpcore BFT (UNL #1)│◄─NPL─►│ hpcore BFT (UNL #2)│◄─NPL─►│ hpcore BFT (UNL #3)│
-│ Consensus X-Ray UI │       │ Consensus X-Ray UI │       │ Consensus X-Ray UI │
-└────────────────────┘       └────────────────────┘       └────────────────────┘
-         └──────────────────────────┬──────────────────────────┘
-                                    ▼
-      2-of-3 / 3-of-3 Ed25519-Signed Cross-Chain Execution Certificates
-         (Zero wrapped tokens · Zero single-RPC trust · Zero AWS)
-```
+## Built-In Pluggable Chain Adapters (6 Chains)
 
-## Quick Start
+| Adapter ID | Local Verification Engine Inside Every Validator | Local Daemon? |
+| :--- | :--- | :--- |
+| **`ethereum`** *(NEW)* | Upstream **`a16z/helios` v0.12.2** Rust light client (SHA-256 verified) verifying **Beacon Chain BLS12-381 Sync Committee** ($\ge 342/512$ validators) + **`eth_getProof` Merkle-Patricia Trie (MPT)** account verification on Ethereum Mainnet with dual-Beacon weak-subjectivity checkpoint cross-verification | `helios` (`127.0.0.1:18545`) |
+| **`bitcoin`** | Upstream **Bitcoin Core `bitcoind` v28.1** (`-prune=550`, Signet or Mainnet) P2P node + local 80-byte raw block header double-SHA256 & compact `nBits` PoW verification | `bitcoind` (`127.0.0.1:38332`) |
+| **`cardano`** | Upstream **IOG `mithril-client` v0.13.9** statically linked binary verifying live Cardano Mainnet SPO STM certificate chains to `GENESIS_VERIFICATION_KEY` | CLI on demand |
+| **`stellar`** | Multi-validator Horizon cross-check + local **SHA-256 recomputation over raw binary XDR `LedgerHeader`** | Stateless |
+| **`midnight`** | Multi-endpoint Substrate finalized header verification + local **SCALE encoding & RFC-7693 `Blake2b-256` verification** of `finalizedHash` & `stateRoot` | Stateless |
+| **`xahau`** | Independent Mainnet Xahau peers validated UNL ledger quorum check | Stateless |
 
-### 1. Run Unit Tests (Zero External Dependencies)
+---
+
+## 60-Second Developer Quick Start
+
+### 1. Scaffold & Validate Your Own Custom Multichain Network
 ```bash
-node --test tests/sovereign-mesh.test.mjs
+# Scaffold a 3-chain Ethereum (Helios) + Midnight + Xahau network
+node cli/sovereign-mesh.mjs init ./my-mesh \
+  --chains ethereum,midnight,xahau \
+  --validators 3 \
+  --threshold 66 \
+  --mode public
+
+# Validate manifest, BFT quorum math, host policy & custom app.cjs
+node cli/sovereign-mesh.mjs validate --config ./my-mesh/mesh.json
 ```
 
-### 2. Spin Up & Verify a Real 3-Node HotPocket BFT Mesh Locally (Podman / Docker)
-Launches **3 separate networked containers** (`sovereign-mesh-1`, `2`, `3`), executes the owner-signed `/mesh/bootstrap` UNL ceremony, connects all 3 `hpcore` validators into a 66%-threshold BFT mesh, verifies all 5 live chains independently, and commits a 3-of-3 Ed25519 cross-chain settlement certificate:
+### 2. Run Unit & SDK Tests (Zero External Dependencies)
+```bash
+npm test
+```
+
+### 3. Spin Up & Verify the Flagship 6-Chain 3-Node HotPocket BFT Cluster Locally
+Runs **3 isolated networked Podman/Docker containers** (`sovereign-mesh-1`, `2`, `3`) with all 6 chains (including live Ethereum `Helios` BLS12-381 + MPT proofs) and executes both `POST /api/coordinate` and custom `POST /api/app-call`:
 ```bash
 ./scripts/run-local-3node-mesh.sh
 ./scripts/verify-3node-mesh.sh
 ```
-Open the live **Consensus X-Ray Dashboard** in your browser at:
+Open the live **Consensus X-Ray Dashboard** at:
 - Node 1: `http://127.0.0.1:18181`
 - Node 2: `http://127.0.0.1:18182`
 - Node 3: `http://127.0.0.1:18183`
 
-### 3. Deploy Across 3 Independent Evernode Mainnet Hosts
+Check status or run reproducible live benchmarks at any time:
 ```bash
-cd cli && npm install
-# Pre-flight host discovery & XAH/EVR reserve check:
-node deploy-mesh-evernode.mjs --replicas 3 --dry-run --wallet-file /path/to/.evernode-mainnet-tenant.json
-
-# Live 3-host Evernode Mainnet BFT deployment:
-node deploy-mesh-evernode.mjs \
-  --replicas 3 \
-  --image ghcr.io/xrplnick/evernode-sovereign-mesh:latest \
-  --wallet-file /path/to/.evernode-mainnet-tenant.json \
-  --moments 12
+node cli/sovereign-mesh.mjs status
+node cli/sovereign-mesh.mjs benchmark --rounds 5 --out BENCHMARKS.md
 ```
+
+### 4. Deploy Across Evernode Mainnet (`public` Discovery OR `pinned` Consortium Mode)
+```bash
+cd cli && npm install && cd ..
+
+# Mode A: Public Evernode Mainnet host auto-discovery (pre-flight dry run)
+node cli/sovereign-mesh.mjs deploy \
+  --config mesh.json \
+  --mode public \
+  --dry-run \
+  --wallet-file /path/to/.evernode-mainnet-tenant.json
+
+# Mode B: Sovereign Consortium / Pinned Hosts (strictly verifies ONLY your N hosts; never substitutes public hosts)
+node cli/sovereign-mesh.mjs deploy \
+  --config mesh.json \
+  --mode pinned \
+  --hosts rHost1Address...,rHost2Address...,rHost3Address... \
+  --dry-run \
+  --wallet-file /path/to/.evernode-mainnet-tenant.json
+```
+
+---
+
+## Reference Examples Included
+
+- [`mesh.json`](./mesh.json) & [`examples/flagship-6chain/`](./examples/flagship-6chain/) — **Flagship 6-Chain Sovereign Mesh** (`bitcoin`, `ethereum`, `cardano`, `stellar`, `midnight`, `xahau`) + `sovereign-multichain-treasury-guard` custom BFT app.
+- [`examples/flagship-5chain/mesh.json`](./examples/flagship-5chain/mesh.json) — Preserved v1.0 5-chain flagship manifest.
+- [`examples/eth-midnight-guard/`](./examples/eth-midnight-guard/) — Lightweight 3-chain starter (`ethereum`, `midnight`, `xahau`) showing selective daemon startup (omits `bitcoind` and `mithril-client` automatically) and custom Helios + Midnight circuit-breaker logic in ~60 lines of JS.

@@ -1,12 +1,14 @@
 /**
- * 5-Chain Independent Cryptographic Verifier Engine for Evernode Sovereign Mesh.
+ * Multi-Chain Independent Cryptographic Verifier Engine for Evernode Sovereign Mesh.
  *
- * Runs inside each HotPocket container and produces `/contract/mesh/local-chains.json`:
+ * Runs inside each HotPocket container and produces `/contract/mesh/local-chains.json`
+ * ONLY for the chains enabled in the active `mesh.json` manifest:
  *   1. Bitcoin  -> Local `bitcoind` v28.1 P2P validating node (127.0.0.1) + 80-byte raw header double-SHA256 PoW check
- *   2. Cardano  -> Local IOG `mithril-client` v0.13.9 verifying live Mainnet SPO STM certificates against Genesis VK
- *   3. Stellar  -> Independent Horizon validators + raw binary XDR `LedgerHeader` SHA-256 recomputation
- *   4. Midnight -> Multi-endpoint Substrate finalized header + local SCALE RFC-7693 Blake2b-256 recomputation
- *   5. Xahau    -> Multi-peer independent Mainnet validated ledger quorum check
+ *   2. Ethereum -> Local `a16z/helios` v0.12.2 Rust light client (127.0.0.1:18545) verifying BLS12-381 Sync Committee + MPT eth_getProof
+ *   3. Cardano  -> Local IOG `mithril-client` v0.13.9 verifying live Mainnet SPO STM certificates against Genesis VK
+ *   4. Stellar  -> Independent Horizon validators + raw binary XDR `LedgerHeader` SHA-256 recomputation
+ *   5. Midnight -> Multi-endpoint Substrate finalized header + local SCALE RFC-7693 Blake2b-256 recomputation
+ *   6. Xahau    -> Multi-peer independent Mainnet validated ledger quorum check
  */
 
 import { execFile } from "node:child_process";
@@ -14,10 +16,29 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
+  DEFAULT_BEACON_RPCS,
+  DEFAULT_EXECUTION_RPC,
+  ETHEREUM_DEPOSIT_CONTRACT,
+  buildHeliosDaemonSpec,
+  formatWeiToEth,
+  resolveVerifiedEthereumCheckpoint,
+  verifyEthereumHelios,
+} from "../adapters/ethereum.mjs";
+import {
   verifyBitcoinHeaderPoW,
   verifyStellarHeaderXdr,
   verifySubstrateHeaderBlake2b,
 } from "./crypto-primitives.mjs";
+
+export {
+  DEFAULT_BEACON_RPCS,
+  DEFAULT_EXECUTION_RPC,
+  ETHEREUM_DEPOSIT_CONTRACT,
+  buildHeliosDaemonSpec,
+  formatWeiToEth,
+  resolveVerifiedEthereumCheckpoint,
+  verifyEthereumHelios,
+};
 
 const execFileAsync = promisify(execFile);
 
@@ -574,22 +595,53 @@ export async function verifyXahauQuorum({
   };
 }
 
-export async function runAllChainVerifiers(opts = {}) {
-  const [bitcoin, cardano, stellar, midnight, xahau] = await Promise.all([
-    verifyBitcoinLocal(opts.bitcoin),
-    verifyCardanoMithril(opts.cardano),
-    verifyStellarXdrQuorum(opts.stellar),
-    verifyMidnightFinalized(opts.midnight),
-    verifyXahauQuorum(opts.xahau),
-  ]);
+const BUILTIN_VERIFIER_FNS = {
+  bitcoin: verifyBitcoinLocal,
+  ethereum: verifyEthereumHelios,
+  cardano: verifyCardanoMithril,
+  stellar: verifyStellarXdrQuorum,
+  midnight: verifyMidnightFinalized,
+  xahau: verifyXahauQuorum,
+};
 
-  const chains = { bitcoin, cardano, stellar, midnight, xahau };
-  const verifiedCount = Object.values(chains).filter((c) => c.verified).length;
+export async function runSelectedChainVerifiers(chainIds, opts = {}) {
+  const list =
+    Array.isArray(chainIds) && chainIds.length > 0
+      ? chainIds.map((c) => String(c).trim().toLowerCase())
+      : Object.keys(BUILTIN_VERIFIER_FNS);
+
+  const entries = await Promise.all(
+    list.map(async (id) => {
+      const fn = opts.customVerifiers?.[id] || BUILTIN_VERIFIER_FNS[id];
+      if (typeof fn !== "function") {
+        return [
+          id,
+          {
+            chain: id,
+            verified: false,
+            error: `Unsupported chain verifier: ${id}`,
+            checkedAt: new Date().toISOString(),
+          },
+        ];
+      }
+      const res = await fn(opts[id] || {});
+      return [id, res];
+    })
+  );
+
+  const chains = Object.fromEntries(entries);
+  const verifiedCount = Object.values(chains).filter((c) => c && c.verified).length;
   return {
     updatedAt: new Date().toISOString(),
+    enabledChains: list,
     verifiedCount,
-    totalChains: 5,
-    allVerified: verifiedCount === 5,
+    totalChains: list.length,
+    allVerified: verifiedCount === list.length && list.length > 0,
     chains,
   };
+}
+
+export async function runAllChainVerifiers(opts = {}) {
+  const chainIds = Array.isArray(opts.chains) && opts.chains.length > 0 ? opts.chains : Object.keys(BUILTIN_VERIFIER_FNS);
+  return runSelectedChainVerifiers(chainIds, opts);
 }

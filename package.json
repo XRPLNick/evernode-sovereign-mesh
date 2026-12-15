@@ -1,10 +1,16 @@
 {
   "name": "evernode-sovereign-mesh",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
-  "description": "3-Node HotPocket BFT Multi-Chain Coordinator running independently validating L1 clients across Bitcoin, Cardano (Mithril), Stellar, Midnight, and Xahau on Evernode",
+  "description": "Modular Programmable Multichain BFT Platform on Evernode — independently validating Bitcoin, Ethereum (Helios), Cardano (Mithril), Stellar, Midnight, and Xahau networks on demand",
+  "bin": {
+    "sovereign-mesh": "./cli/sovereign-mesh.mjs"
+  },
   "scripts": {
-    "test": "node --test tests/*.test.mjs"
+    "test": "node --test tests/*.test.mjs",
+    "validate": "node cli/sovereign-mesh.mjs validate --config mesh.json",
+    "dev": "node cli/sovereign-mesh.mjs dev --config mesh.json",
+    "benchmark": "node cli/sovereign-mesh.mjs benchmark --out BENCHMARKS.md"
   }
 }

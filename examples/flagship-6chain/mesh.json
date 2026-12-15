@@ -1,0 +1,31 @@
+{
+  "name": "sovereign-mesh-flagship-6chain",
+  "version": "2.0.0",
+  "chains": [
+    "bitcoin",
+    "ethereum",
+    "cardano",
+    "stellar",
+    "midnight",
+    "xahau"
+  ],
+  "validators": 3,
+  "consensus": {
+    "threshold": 66,
+    "roundtimeMs": 2000
+  },
+  "deployment": {
+    "mode": "public",
+    "pinnedHosts": [],
+    "minRamMb": 2048,
+    "minDiskMb": 12000,
+    "minReputation": 100,
+    "maxFeeEvr": 0.05,
+    "distinctIpPreferred": true,
+    "distinctIpRequired": false,
+    "bitcoinNetwork": "signet"
+  },
+  "app": {
+    "entry": "./examples/flagship-6chain/app.cjs"
+  }
+}
