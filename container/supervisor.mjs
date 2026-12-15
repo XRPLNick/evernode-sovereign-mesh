@@ -33,6 +33,7 @@ import {
   computeBftMath,
   defineMeshApp,
   quorumNeeded,
+  settlement,
   validateMeshConfig,
 } from "../sdk/index.mjs";
 import {
@@ -41,7 +42,8 @@ import {
   signWithHpKey,
   verifyWithHpPubkey,
 } from "./crypto-primitives.mjs";
-import { runSelectedChainVerifiers } from "./verifiers.mjs";
+import { RotatingLogWriter } from "./log-rotator.mjs";
+import { runSelectedChainVerifiers, verifyBitcoinTxInclusion } from "./verifiers.mjs";
 
 const require = createRequire(import.meta.url);
 const sdkCore = require("../sdk/core.cjs");
@@ -145,19 +147,84 @@ function getOrCreateSecret(name) {
   return val;
 }
 
-function getCgroupMemory() {
+function readProcVmRssMb(pid) {
+  if (!pid) return 0;
+  try {
+    const txt = fs.readFileSync(`/proc/${pid}/status`, "utf8");
+    const m = txt.match(/^VmRSS:\s+(\d+)\s+kB/m);
+    return m ? Number((Number(m[1]) / 1024).toFixed(1)) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function getContainerResources({ pids = {}, dirs = {} } = {}) {
+  let memoryUsedBytes = process.memoryUsage().rss;
+  let memoryPeakBytes = 0;
+  let memoryLimitBytes = 0;
+  let anonBytes = 0;
+  let fileCacheBytes = 0;
+  let kernelBytes = 0;
+  let cpuUsageSec = 0;
+
   try {
     if (fs.existsSync("/sys/fs/cgroup/memory.current")) {
-      const used = Number(fs.readFileSync("/sys/fs/cgroup/memory.current", "utf8").trim()) || 0;
+      memoryUsedBytes = Number(fs.readFileSync("/sys/fs/cgroup/memory.current", "utf8").trim()) || memoryUsedBytes;
+    }
+    if (fs.existsSync("/sys/fs/cgroup/memory.peak")) {
+      memoryPeakBytes = Number(fs.readFileSync("/sys/fs/cgroup/memory.peak", "utf8").trim()) || 0;
+    }
+    if (fs.existsSync("/sys/fs/cgroup/memory.max")) {
       const maxRaw = fs.readFileSync("/sys/fs/cgroup/memory.max", "utf8").trim();
-      const limit = maxRaw === "max" ? 0 : Number(maxRaw) || 0;
-      return { memoryUsedBytes: used, memoryLimitBytes: limit };
+      memoryLimitBytes = maxRaw === "max" ? 0 : Number(maxRaw) || 0;
+    }
+    if (fs.existsSync("/sys/fs/cgroup/memory.stat")) {
+      const statTxt = fs.readFileSync("/sys/fs/cgroup/memory.stat", "utf8");
+      for (const line of statTxt.split(/\r?\n/)) {
+        const [k, v] = line.trim().split(/\s+/);
+        if (k === "anon") anonBytes = Number(v) || 0;
+        else if (k === "file") fileCacheBytes = Number(v) || 0;
+        else if (k === "kernel") kernelBytes = Number(v) || 0;
+      }
+    }
+    if (fs.existsSync("/sys/fs/cgroup/cpu.stat")) {
+      const cpuTxt = fs.readFileSync("/sys/fs/cgroup/cpu.stat", "utf8");
+      const m = cpuTxt.match(/^usage_usec\s+(\d+)/m);
+      if (m) cpuUsageSec = Number((Number(m[1]) / 1e6).toFixed(2));
     }
   } catch {
-    // ignore
+    // ignore non-cgroup-v2 environments
   }
-  const rss = process.memoryUsage().rss;
-  return { memoryUsedBytes: rss, memoryLimitBytes: 0 };
+
+  const processVmRssMb = {
+    supervisor: readProcVmRssMb(process.pid),
+    bitcoind: readProcVmRssMb(pids.bitcoind),
+    helios: readProcVmRssMb(pids.helios),
+    hpcore: readProcVmRssMb(pids.hpcore),
+  };
+  processVmRssMb.total = Number(
+    (processVmRssMb.supervisor + processVmRssMb.bitcoind + processVmRssMb.helios + processVmRssMb.hpcore).toFixed(1)
+  );
+
+  const diskBreakdownMb = {
+    bitcoin: Number((getDirBytes(dirs.bitcoin || BITCOIN_DATA_DIR) / 1048576).toFixed(1)),
+    helios: Number((getDirBytes(dirs.helios || HELIOS_DATA_DIR) / 1048576).toFixed(1)),
+    mithril: Number((getDirBytes(dirs.mithril || MITHRIL_DATA_DIR) / 1048576).toFixed(1)),
+    logs: Number((getDirBytes(dirs.logs || LOGS_DIR) / 1048576).toFixed(1)),
+  };
+
+  return {
+    memoryUsedBytes,
+    memoryUsedMb: Number((memoryUsedBytes / 1048576).toFixed(1)),
+    memoryPeakMb: memoryPeakBytes ? Number((memoryPeakBytes / 1048576).toFixed(1)) : null,
+    memoryLimitMb: memoryLimitBytes ? Number((memoryLimitBytes / 1048576).toFixed(1)) : null,
+    anonMb: Number((anonBytes / 1048576).toFixed(1)),
+    fileCacheMb: Number((fileCacheBytes / 1048576).toFixed(1)),
+    kernelMb: Number((kernelBytes / 1048576).toFixed(1)),
+    cpuUsageSec,
+    processVmRssMb,
+    diskBreakdownMb,
+  };
 }
 
 function getDirBytes(dirPath) {
@@ -283,17 +350,20 @@ class ManagedProcess {
     if (!spec) return;
     const safeCmdLog = spec.args.map((a) => (a.startsWith("-rpcpassword=") ? "-rpcpassword=***" : a)).join(" ");
     log("info", `[${this.name}] starting: ${spec.cmd} ${safeCmdLog}`);
-    const logStream = fs.createWriteStream(path.join(LOGS_DIR, `${this.name}.log`), { flags: "a" });
+    const logWriter = new RotatingLogWriter(path.join(LOGS_DIR, `${this.name}.log`), {
+      maxBytes: 10 * 1024 * 1024,
+      maxBackups: 1,
+    });
     this.startedAt = new Date().toISOString();
     this.child = spawn(spec.cmd, spec.args, {
       cwd: spec.cwd || "/",
       env: spec.env,
       stdio: ["ignore", "pipe", "pipe"],
     });
-    this.child.stdout.on("data", (d) => logStream.write(d));
-    this.child.stderr.on("data", (d) => logStream.write(d));
+    this.child.stdout.on("data", (d) => logWriter.write(d));
+    this.child.stderr.on("data", (d) => logWriter.write(d));
     this.child.on("exit", (code, signal) => {
-      logStream.end();
+      logWriter.end();
       this.lastExit = { code, signal, at: new Date().toISOString() };
       this.child = null;
       if (this.stopping) return;
@@ -537,6 +607,17 @@ async function main() {
 
   const getBitcoinNetwork = () =>
     String(process.env.BITCOIN_NETWORK || meshConfig?.deployment?.bitcoinNetwork || "signet").trim().toLowerCase();
+  const getBitcoinRequireFullSync = () =>
+    process.env.BITCOIN_REQUIRE_FULL_SYNC !== undefined
+      ? String(process.env.BITCOIN_REQUIRE_FULL_SYNC).trim().toLowerCase() !== "false"
+      : meshConfig?.chainOptions?.bitcoin?.requireFullSync !== false;
+  const getBitcoinAssumeValid = () =>
+    process.env.BITCOIN_ASSUME_VALID !== undefined
+      ? String(process.env.BITCOIN_ASSUME_VALID).trim().toLowerCase() === "true"
+      : Boolean(meshConfig?.chainOptions?.bitcoin?.assumeValid);
+
+  let validatorPaused = false;
+  const lifecycleNonces = new Set();
 
   // 1. Selective Bitcoin Core v28.1 P2P validating node (ONLY started when "bitcoin" in meshConfig.chains)
   const bitcoindProc = new ManagedProcess("bitcoind", () => {
@@ -555,6 +636,7 @@ async function main() {
       "-listen=0",
       "-txindex=0",
       "-disablewallet=1",
+      "-nodebuglogfile=1",
       `-rpcbind=127.0.0.1`,
       `-rpcallowip=127.0.0.1`,
       `-rpcport=${BITCOIN_RPC_PORT}`,
@@ -562,6 +644,9 @@ async function main() {
       `-rpcpassword=${btcRpcPass}`,
       "-printtoconsole=1",
     ];
+    if (!getBitcoinAssumeValid()) {
+      args.push("-assumevalid=0");
+    }
     if (btcNet === "signet") args.unshift("-signet");
     else if (btcNet === "testnet4") args.unshift("-testnet4");
     else if (btcNet === "testnet") args.unshift("-testnet");
@@ -648,8 +733,13 @@ async function main() {
       log("warn", `${HP_CFG_PATH} missing; hpcore will not start`);
       return null;
     }
-    if (!clusterReady) {
-      log("info", "MESH_CLUSTER_WAIT=true: holding hpcore at genesis Ledger #0 awaiting signed /mesh/bootstrap");
+    if (!clusterReady || validatorPaused) {
+      log(
+        "info",
+        validatorPaused
+          ? "Validator paused via owner-signed lifecycle command; hpcore stays stopped"
+          : "MESH_CLUSTER_WAIT=true: holding hpcore at genesis Ledger #0 awaiting signed /mesh/bootstrap"
+      );
       return null;
     }
     return {
@@ -688,6 +778,8 @@ async function main() {
           rpcUser: "mesh",
           rpcPass: btcRpcPass,
           network: getBitcoinNetwork(),
+          requireFullSync: getBitcoinRequireFullSync(),
+          assumeValid: getBitcoinAssumeValid(),
         },
         ethereum: {
           rpcPort: HELIOS_RPC_PORT,
@@ -727,7 +819,7 @@ async function main() {
   let latestConsensusState = null;
 
   async function pollHotPocket() {
-    if (!clusterReady || !hpcoreProc.summary().running || shuttingDown) return;
+    if (!clusterReady || validatorPaused || !hpcoreProc.summary().running || shuttingDown) return;
     hpCfg = readJsonSafe(HP_CFG_PATH, hpCfg);
     const userPort = Number(hpCfg?.user?.port || 8080);
     let hpc = null;
@@ -796,10 +888,33 @@ async function main() {
   function buildFullStatus() {
     hpCfg = readJsonSafe(HP_CFG_PATH, hpCfg);
     const peerData = readJsonSafe(PEER_ATTESTATIONS_FILE, { peers: {} });
-    const mem = getCgroupMemory();
+    const resStats = getContainerResources({
+      pids: {
+        bitcoind: bitcoindProc.summary().pid,
+        helios: heliosProc.summary().pid,
+        hpcore: hpcoreProc.summary().pid,
+      },
+      dirs: {
+        bitcoin: BITCOIN_DATA_DIR,
+        helios: HELIOS_DATA_DIR,
+        mithril: MITHRIL_DATA_DIR,
+        logs: LOGS_DIR,
+      },
+    });
     const diskBytes = getDirBytes(MESH_DIR);
     const quotaKb = Number(sashiVars.DISK_QUOTA_BYTES || 0);
     const diskQuotaBytes = quotaKb > 0 ? (quotaKb < 10_000_000_000 ? quotaKb * 1024 : quotaKb) : 0;
+    const nodePublicKey = String(hpCfg?.node?.public_key || "").toLowerCase();
+    let validatorXahauAddress = null;
+    let validatorStellarAddress = null;
+    if (nodePublicKey.length >= 64) {
+      try {
+        validatorXahauAddress = settlement.hpPubkeyToXahauAddress(nodePublicKey);
+        validatorStellarAddress = settlement.hpPubkeyToStellarAddress(nodePublicKey);
+      } catch {
+        // ignore
+      }
+    }
     const bftMath = computeBftMath(
       Math.max(1, latestHpStatus.unl.length || meshConfig.validators),
       meshConfig.consensus.threshold
@@ -807,12 +922,15 @@ async function main() {
 
     return {
       service: "evernode-sovereign-mesh",
-      version: "2.0.0",
+      version: "2.1.0",
       nodeLabel: NODE_LABEL,
-      nodePublicKey: String(hpCfg?.node?.public_key || "").toLowerCase(),
+      nodePublicKey,
+      validatorXahauAddress,
+      validatorStellarAddress,
       contractId: String(hpCfg?.contract?.id || ""),
       customDomain: sashiVars.CUSTOM_DOMAIN_ADDRESS || null,
       clusterReady,
+      validatorPaused,
       uptimeSeconds: Math.floor((Date.now() - bootTime) / 1000),
       meshConfig: {
         name: meshConfig.name,
@@ -820,6 +938,7 @@ async function main() {
         chains: meshConfig.chains,
         validators: meshConfig.validators,
         consensus: meshConfig.consensus,
+        chainOptions: meshConfig.chainOptions || {},
         deployment: {
           mode: clusterMeta?.deploymentMode || meshConfig.deployment.mode,
           pinnedHostCount: Array.isArray(meshConfig.deployment.pinnedHosts)
@@ -846,8 +965,16 @@ async function main() {
         meshDiskMb: Number((diskBytes / 1048576).toFixed(1)),
         diskQuotaBytes,
         diskUsedPct: diskQuotaBytes > 0 ? Number(((diskBytes / diskQuotaBytes) * 100).toFixed(1)) : null,
-        memoryUsedBytes: mem.memoryUsedBytes,
-        memoryUsedMb: Number((mem.memoryUsedBytes / 1048576).toFixed(1)),
+        diskBreakdownMb: resStats.diskBreakdownMb,
+        memoryUsedBytes: resStats.memoryUsedBytes,
+        memoryUsedMb: resStats.memoryUsedMb,
+        memoryPeakMb: resStats.memoryPeakMb,
+        memoryLimitMb: resStats.memoryLimitMb,
+        anonMb: resStats.anonMb,
+        fileCacheMb: resStats.fileCacheMb,
+        kernelMb: resStats.kernelMb,
+        cpuUsageSec: resStats.cpuUsageSec,
+        processVmRssMb: resStats.processVmRssMb,
       },
     };
   }
@@ -889,7 +1016,42 @@ async function main() {
     return { ok: true, nodePubkey, intentHash, verifiedChains, signature };
   }
 
-  function signAppCallLocally({ action, params, nonce }) {
+  async function verifyLocalSourceTx(sourceTx) {
+    if (!sourceTx || typeof sourceTx !== "object" || !sourceTx.txid) return null;
+    const chain = String(sourceTx.chain || "").trim().toLowerCase();
+    if (chain === "bitcoin") {
+      const res = await verifyBitcoinTxInclusion({
+        rpcPort: BITCOIN_RPC_PORT,
+        rpcUser: "mesh",
+        rpcPass: btcRpcPass,
+        network: getBitcoinNetwork(),
+        txid: sourceTx.txid,
+        blockHash: sourceTx.blockHash,
+        minConfirmations: Number(sourceTx.minConfirmations || 1),
+        requireFullSync: getBitcoinRequireFullSync(),
+      });
+      if (!res.verified) {
+        return { verified: false, chain: "bitcoin", error: res.error || "tx_unverified" };
+      }
+      // Return deterministic fields only (omit live `confirmations` integer so all WAN peers agree identically)
+      return {
+        verified: true,
+        chain: "bitcoin",
+        network: res.network,
+        txid: res.txid,
+        blockHash: res.blockHash,
+        blockHeight: res.blockHeight,
+        minConfirmationsMet: Boolean(res.minConfirmationsMet),
+        merkleRoot: res.merkleRoot,
+        outputs: res.outputs,
+        opReturnHex: res.opReturnHex,
+        opReturnUtf8: res.opReturnUtf8,
+      };
+    }
+    return { verified: false, chain, error: `unsupported_source_tx_chain:${chain}` };
+  }
+
+  async function signAppCallLocally({ action, params, nonce, sourceTx = null }) {
     hpCfg = readJsonSafe(HP_CFG_PATH, hpCfg);
     const nodePubkey = String(hpCfg?.node?.public_key || "").toLowerCase();
     const nodePrivkey = String(hpCfg?.node?.private_key || "");
@@ -897,17 +1059,74 @@ async function main() {
       throw new Error("HotPocket validator keys unavailable");
     }
     const safeParams = params && typeof params === "object" && !Array.isArray(params) ? params : {};
-    const callEnvelope = {
-      appName: appMeta.name,
-      action: String(action || "").trim(),
-      nonce: String(nonce || ""),
-      params: safeParams,
-    };
+    const hasSourceTx = Boolean(sourceTx && typeof sourceTx === "object" && !Array.isArray(sourceTx) && sourceTx.txid);
+    const canonicalSourceTx = hasSourceTx
+      ? {
+          blockHash: String(sourceTx.blockHash || "").trim().toLowerCase(),
+          chain: String(sourceTx.chain || "").trim().toLowerCase(),
+          minConfirmations: Number(sourceTx.minConfirmations || 1),
+          txid: String(sourceTx.txid || "").trim().toLowerCase(),
+        }
+      : null;
+
+    const callEnvelope = canonicalSourceTx
+      ? {
+          appName: appMeta.name,
+          action: String(action || "").trim(),
+          nonce: String(nonce || ""),
+          params: safeParams,
+          sourceTx: canonicalSourceTx,
+        }
+      : {
+          appName: appMeta.name,
+          action: String(action || "").trim(),
+          nonce: String(nonce || ""),
+          params: safeParams,
+        };
     const callHash = sha256Hex(canonicalJson(callEnvelope));
     const verifiedChains = compactLocalChains(latestLocalChains, meshConfig.chains);
-    const signable = canonicalJson({ callHash, nodePubkey, verifiedChains });
-    const signature = signWithHpKey(signable, nodePrivkey);
-    return { ok: true, nodePubkey, callHash, verifiedChains, signature };
+    const verifiedSourceTx = canonicalSourceTx ? await verifyLocalSourceTx(canonicalSourceTx) : null;
+    const signableObj = canonicalSourceTx
+      ? { callHash, nodePubkey, verifiedChains, verifiedSourceTx }
+      : { callHash, nodePubkey, verifiedChains };
+    const signature = signWithHpKey(canonicalJson(signableObj), nodePrivkey);
+    return {
+      ok: true,
+      nodePubkey,
+      callHash,
+      verifiedChains,
+      ...(canonicalSourceTx ? { verifiedSourceTx } : {}),
+      signature,
+    };
+  }
+
+  async function findCommittedAppCertificate(certificateId) {
+    const cid = String(certificateId || "").trim();
+    const findIn = (st) =>
+      Array.isArray(st?.appCertificates)
+        ? st.appCertificates.find((c) => c && c.certificateId === cid) || null
+        : null;
+
+    const cached = findIn(latestConsensusState);
+    if (cached) return cached;
+
+    if (!clusterReady || validatorPaused || !hpcoreProc.summary().running) return null;
+    hpCfg = readJsonSafe(HP_CFG_PATH, hpCfg);
+    const userPort = Number(hpCfg?.user?.port || 8080);
+    let hpc = null;
+    try {
+      hpc = await createLocalHpClient(userPort);
+      const readRes = await hpc.submitContractReadRequest(JSON.stringify({ cmd: "status" }));
+      if (readRes?.ok && readRes.consensusState) {
+        latestConsensusState = readRes.consensusState;
+        return findIn(latestConsensusState);
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      if (hpc) await hpc.close().catch(() => {});
+    }
   }
 
   const dashboardHtml = fs.existsSync(DASHBOARD_HTML_PATH)
@@ -952,14 +1171,21 @@ async function main() {
         res.statusCode = 200;
         res.end(
           JSON.stringify({
-            status: st.clusterReady && st.hotpocket.connected ? "ok" : "bootstrapping",
+            status: validatorPaused
+              ? "paused"
+              : st.clusterReady && st.hotpocket.connected
+              ? "ok"
+              : "bootstrapping",
             version: st.version,
             meshName: st.meshConfig.name,
             deploymentMode: st.meshConfig.deployment.mode,
             appName: st.app.name,
             nodeLabel: st.nodeLabel,
             nodePublicKey: st.nodePublicKey,
+            validatorXahauAddress: st.validatorXahauAddress,
+            validatorStellarAddress: st.validatorStellarAddress,
             clusterReady: st.clusterReady,
+            validatorPaused: st.validatorPaused,
             lclSeqNo: st.hotpocket.lclSeqNo,
             lclHash: st.hotpocket.lclHash,
             unlSize: st.hotpocket.unl.length,
@@ -983,15 +1209,29 @@ async function main() {
 
       if (req.method === "GET" && url.pathname === "/mesh/node-info") {
         hpCfg = readJsonSafe(HP_CFG_PATH, hpCfg);
+        const pk = String(hpCfg?.node?.public_key || "").toLowerCase();
+        let xahAddr = null;
+        let xlmAddr = null;
+        if (pk.length >= 64) {
+          try {
+            xahAddr = settlement.hpPubkeyToXahauAddress(pk);
+            xlmAddr = settlement.hpPubkeyToStellarAddress(pk);
+          } catch {
+            // ignore
+          }
+        }
         res.setHeader("Content-Type", "application/json");
         res.statusCode = 200;
         res.end(
           JSON.stringify({
             nodeLabel: NODE_LABEL,
-            nodePublicKey: String(hpCfg?.node?.public_key || "").toLowerCase(),
+            nodePublicKey: pk,
+            validatorXahauAddress: xahAddr,
+            validatorStellarAddress: xlmAddr,
             ownerPublicKey: getOwnerPubkey(hpCfg),
             contractId: String(hpCfg?.contract?.id || ""),
             clusterReady,
+            validatorPaused,
             userPort: Number(hpCfg?.user?.port || 8080),
             meshPort: Number(hpCfg?.mesh?.port || 22860),
             httpPort,
@@ -1103,11 +1343,166 @@ async function main() {
         return;
       }
 
+      if (req.method === "POST" && url.pathname === "/mesh/lifecycle") {
+        const raw = await readHttpBody(req, 32 * 1024);
+        const body = JSON.parse(raw);
+        hpCfg = readJsonSafe(HP_CFG_PATH, hpCfg);
+        const ownerPubkey = getOwnerPubkey(hpCfg);
+        if (!ownerPubkey) {
+          res.statusCode = 500;
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify({ ok: false, error: "owner_pubkey_not_configured" }));
+          return;
+        }
+        const payload = body?.payload;
+        const signature = String(body?.signature || "");
+        if (!payload || !verifyWithHpPubkey(canonicalJson(payload), signature, ownerPubkey)) {
+          res.statusCode = 401;
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify({ ok: false, error: "invalid_owner_signature" }));
+          return;
+        }
+        const ts = Number(payload.timestamp || 0);
+        const nonce = String(payload.nonce || "").trim();
+        if (!nonce || lifecycleNonces.has(nonce) || Math.abs(Date.now() - ts) > 300000) {
+          res.statusCode = 409;
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify({ ok: false, error: "invalid_or_replayed_lifecycle_nonce" }));
+          return;
+        }
+        lifecycleNonces.add(nonce);
+
+        const action = String(payload.action || "").trim().toLowerCase();
+        if (action === "pause_validator") {
+          validatorPaused = true;
+          await hpcoreProc.stop("SIGINT", 8000);
+          latestHpStatus.connected = false;
+          log("warn", "Owner-signed lifecycle: validator PAUSED (hpcore stopped & co-signing disabled)");
+          res.setHeader("Content-Type", "application/json");
+          res.statusCode = 200;
+          res.end(JSON.stringify({ ok: true, action, validatorPaused: true }));
+          return;
+        }
+        if (action === "resume_validator") {
+          validatorPaused = false;
+          if (clusterReady) {
+            hpcoreProc.start();
+            setTimeout(pollHotPocket, 3000);
+          }
+          log("info", "Owner-signed lifecycle: validator RESUMED (hpcore restarting for ledger catch-up)");
+          res.setHeader("Content-Type", "application/json");
+          res.statusCode = 200;
+          res.end(JSON.stringify({ ok: true, action, validatorPaused: false }));
+          return;
+        }
+
+        res.statusCode = 400;
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ ok: false, error: "unknown_lifecycle_action" }));
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/mesh/cosign-settlement") {
+        if (!checkRateLimit(ip)) {
+          res.statusCode = 429;
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify({ ok: false, error: "rate_limited" }));
+          return;
+        }
+        if (validatorPaused || !clusterReady || !hpcoreProc.summary().running) {
+          res.statusCode = 503;
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify({ ok: false, error: validatorPaused ? "validator_paused" : "cluster_not_ready" }));
+          return;
+        }
+        const raw = await readHttpBody(req, 32 * 1024);
+        const body = JSON.parse(raw);
+        const certificateId = String(body.certificateId || "").trim();
+        const settlementIndex = Number(body.settlementIndex ?? 0);
+
+        const cert = await findCommittedAppCertificate(certificateId);
+        if (!cert) {
+          res.statusCode = 404;
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify({ ok: false, error: "certificate_not_committed_in_local_bft" }));
+          return;
+        }
+        const item = cert.result?.settlementPayloads?.[settlementIndex];
+        if (!item || typeof item !== "object") {
+          res.statusCode = 400;
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify({ ok: false, error: "settlement_payload_not_found" }));
+          return;
+        }
+
+        hpCfg = readJsonSafe(HP_CFG_PATH, hpCfg);
+        const nodePubkey = String(hpCfg?.node?.public_key || "").toLowerCase();
+        const nodePrivkey = String(hpCfg?.node?.private_key || "");
+        if (!nodePubkey || !nodePrivkey) {
+          res.statusCode = 500;
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify({ ok: false, error: "validator_keys_unavailable" }));
+          return;
+        }
+
+        if (item.signingMode === "raw_digest_hex") {
+          const digestBuf = Buffer.from(String(item.digestHex || ""), "hex");
+          const sigHex = settlement.signRawEd25519(digestBuf, nodePrivkey).toString("hex");
+          res.setHeader("Content-Type", "application/json");
+          res.statusCode = 200;
+          res.end(
+            JSON.stringify({
+              ok: true,
+              certificateId,
+              settlementIndex,
+              chain: item.chain,
+              signingMode: item.signingMode,
+              nodePubkey,
+              stellarAddress: settlement.hpPubkeyToStellarAddress(nodePubkey),
+              signatureHex: sigHex,
+            })
+          );
+          return;
+        }
+
+        if (item.signingMode === "xrpl_multisign_txblob") {
+          const signingBuf = settlement.buildXahauMultisignSigningPayload(item.txBlobHex, nodePubkey);
+          const sigHex = settlement.signRawEd25519(signingBuf, nodePrivkey).toString("hex").toUpperCase();
+          res.setHeader("Content-Type", "application/json");
+          res.statusCode = 200;
+          res.end(
+            JSON.stringify({
+              ok: true,
+              certificateId,
+              settlementIndex,
+              chain: item.chain,
+              signingMode: item.signingMode,
+              nodePubkey,
+              xahauAddress: settlement.hpPubkeyToXahauAddress(nodePubkey),
+              signingPubKeyHex: nodePubkey.toUpperCase(),
+              signatureHex: sigHex,
+            })
+          );
+          return;
+        }
+
+        res.statusCode = 400;
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ ok: false, error: `unsupported_signing_mode:${item.signingMode}` }));
+        return;
+      }
+
       if (req.method === "POST" && url.pathname === "/mesh/sign-intent") {
         if (!checkRateLimit(ip)) {
           res.statusCode = 429;
           res.setHeader("Content-Type", "application/json");
           res.end(JSON.stringify({ ok: false, error: "rate_limited" }));
+          return;
+        }
+        if (validatorPaused) {
+          res.statusCode = 503;
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify({ ok: false, error: "validator_paused" }));
           return;
         }
         const raw = await readHttpBody(req, 64 * 1024);
@@ -1126,12 +1521,19 @@ async function main() {
           res.end(JSON.stringify({ ok: false, error: "rate_limited" }));
           return;
         }
+        if (validatorPaused) {
+          res.statusCode = 503;
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify({ ok: false, error: "validator_paused" }));
+          return;
+        }
         const raw = await readHttpBody(req, 64 * 1024);
         const body = JSON.parse(raw);
-        const share = signAppCallLocally({
+        const share = await signAppCallLocally({
           action: body.action,
           params: body.params,
           nonce: body.nonce,
+          sourceTx: body.sourceTx || null,
         });
         res.setHeader("Content-Type", "application/json");
         res.statusCode = 200;
@@ -1236,8 +1638,9 @@ async function main() {
         const action = String(body.action || appMeta.actions[0] || "").trim();
         const params = body.params && typeof body.params === "object" && !Array.isArray(body.params) ? body.params : {};
         const nonce = String(body.nonce || crypto.randomUUID());
+        const sourceTx = body.sourceTx && typeof body.sourceTx === "object" && body.sourceTx.txid ? body.sourceTx : null;
 
-        const localShare = signAppCallLocally({ action, params, nonce });
+        const localShare = await signAppCallLocally({ action, params, nonce, sourceTx });
         const shares = [localShare];
 
         const peerUrls = Array.isArray(clusterMeta?.peerHttpUrls) ? clusterMeta.peerHttpUrls : [];
@@ -1246,8 +1649,8 @@ async function main() {
             const resp = await fetch(`${peerBase.replace(/\/+$/, "")}/mesh/sign-app-call`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ action, params, nonce }),
-              signal: AbortSignal.timeout(6000),
+              body: JSON.stringify({ action, params, nonce, sourceTx }),
+              signal: AbortSignal.timeout(10000),
             });
             if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
             return resp.json();
@@ -1265,7 +1668,7 @@ async function main() {
         try {
           const reply = await submitHpConsensus(
             hpc,
-            { cmd: "app_call", action, params, nonce, peerAppSignatures: shares },
+            { cmd: "app_call", action, params, nonce, ...(sourceTx ? { sourceTx } : {}), peerAppSignatures: shares },
             25000
           );
           const refreshed = await hpc.submitContractReadRequest(JSON.stringify({ cmd: "status" }));

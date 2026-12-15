@@ -45,6 +45,9 @@ const BUILTIN_SPECS = [
         bestHash: String(c?.bestHash || ""),
         p2pPeers: Number(c?.p2pPeers || 0),
         powValid: Boolean(c?.powValid),
+        fullySynced: c?.fullySynced !== undefined ? Boolean(c.fullySynced) : undefined,
+        assumeValidDisabled: c?.assumeValidDisabled !== undefined ? Boolean(c.assumeValidDisabled) : undefined,
+        blockSyncPct: c?.blockSyncPct !== undefined ? Number(c.blockSyncPct) : undefined,
         proofMethod: String(c?.proofMethod || "bitcoind-v28.1-p2p+double-sha256-pow"),
       };
     },

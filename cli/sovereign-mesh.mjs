@@ -114,6 +114,12 @@ Commands:
   benchmark         Run reproducible live verification, BFT finality, and crypto benchmarks
                     Options: --urls <u1,u2,u3> --rounds <5> --out <BENCHMARKS.md> --json <file>
 
+  btc-trigger       Initialize Bitcoin Signet P2WPKH wallet or broadcast a 78-byte SMESH1 OP_RETURN TX
+                    Options: --init-wallet | --broadcast --xahau-dest <r...> --stellar-dest <G...>
+
+  prove             Run full 5-node E2E proof: 100% BTC sync, 4-of-5 Xahau+Stellar vaults, fault/recovery & replay drills
+                    Options: --cluster <.evernode-mesh-cluster.json> [--btc-wallet .btc-signet-wallet.json]
+
 Built-in Pluggable Chain Adapters:
   ${BUILTIN_CHAIN_IDS.join(", ")}
 `);
@@ -524,6 +530,14 @@ async function main() {
       outJson: flags.json || null,
     });
     if (!flags.out) console.log(markdown);
+  } else if (cmd === "btc-trigger") {
+    execFileSync(process.execPath, [path.join(REPO_ROOT, "scripts/btc-signet-trigger.mjs"), ...rest], {
+      stdio: "inherit",
+    });
+  } else if (cmd === "prove") {
+    execFileSync(process.execPath, [path.join(REPO_ROOT, "scripts/reproduce-5node-e2e.mjs"), ...rest], {
+      stdio: "inherit",
+    });
   } else {
     console.error(`Unknown command: "${cmd}"\n`);
     printHelp();

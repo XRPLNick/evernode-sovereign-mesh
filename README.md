@@ -94,5 +94,22 @@ node cli/sovereign-mesh.mjs deploy \
 ## Reference Examples Included
 
 - [`mesh.json`](./mesh.json) & [`examples/flagship-6chain/`](./examples/flagship-6chain/) — **Flagship 6-Chain Sovereign Mesh** (`bitcoin`, `ethereum`, `cardano`, `stellar`, `midnight`, `xahau`) + `sovereign-multichain-treasury-guard` custom BFT app.
+- [`examples/btc-xahau-stellar-bridge/`](./examples/btc-xahau-stellar-bridge/) — **5-Validator (`80%` = `4-of-5`) Bitcoin Signet $\rightarrow$ Native Xahau Testnet + Stellar Testnet Dual-Settlement App**: full Bitcoin sync (`-assumevalid=0`), 78-byte `SMESH1` `OP_RETURN` trigger, non-custodial `4-of-5` native multisig vaults (`asfDisableMaster` / `masterWeight=0`), double-layer replay protection, BGP ASN diversity checks, and automated host failure/recovery drills (`sovereign-mesh prove`).
 - [`examples/flagship-5chain/mesh.json`](./examples/flagship-5chain/mesh.json) — Preserved v1.0 5-chain flagship manifest.
 - [`examples/eth-midnight-guard/`](./examples/eth-midnight-guard/) — Lightweight 3-chain starter (`ethereum`, `midnight`, `xahau`) showing selective daemon startup (omits `bitcoind` and `mithril-client` automatically) and custom Helios + Midnight circuit-breaker logic in ~60 lines of JS.
+
+### Reproduce the 5-Node `80%` Dual-Chain Proof End-to-End
+```bash
+# 1. Pre-flight BGP ASN diversity & XAH/EVR cost check across 5 Evernode hosts (Docker Hub unlocks v1.0.0+ hosts):
+node cli/sovereign-mesh.mjs deploy \
+  --config examples/btc-xahau-stellar-bridge/mesh.json \
+  --image docker.io/<dockerhub-user>/evernode-sovereign-mesh:latest \
+  --moments 6 --dry-run --wallet-file /path/to/.evernode-mainnet-tenant.json
+
+# 2. Initialize local Bitcoin Signet trigger wallet (tb1q...) & fund with >= 2,000 Signet sats:
+node cli/sovereign-mesh.mjs btc-trigger --init-wallet
+
+# 3. After deploying the 5-host cluster (remove --dry-run), run the autonomous proof harness
+#    (100% BTC sync -> 4-of-5 Xahau+Stellar vaults -> Signet OP_RETURN -> 1-host failure drill -> dual L1 broadcast -> replay & recovery drills):
+node cli/sovereign-mesh.mjs prove --cluster .evernode-mesh-cluster.json --out PROOF_REPORT.json
+```

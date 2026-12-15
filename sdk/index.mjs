@@ -21,6 +21,7 @@ export const {
   defineMeshConfig,
   validateMeshApp,
   defineMeshApp,
+  settlement,
 } = core;
 
 export const {

@@ -339,6 +339,7 @@ function evaluateAppCall({
   action,
   params,
   nonce,
+  sourceTx = null,
   peerAppSignatures,
   unlPubkeys,
   supportedChains = null,
@@ -370,12 +371,30 @@ function evaluateAppCall({
   const required = quorumNeeded(unlSet.size, thresholdPct);
 
   const safeParams = params && typeof params === "object" && !Array.isArray(params) ? params : {};
-  const callEnvelope = {
-    appName: app.name,
-    action: actionName,
-    nonce: String(nonce || ""),
-    params: safeParams,
-  };
+  const hasSourceTx = Boolean(sourceTx && typeof sourceTx === "object" && !Array.isArray(sourceTx) && sourceTx.txid);
+  const canonicalSourceTx = hasSourceTx
+    ? {
+        blockHash: String(sourceTx.blockHash || "").trim().toLowerCase(),
+        chain: String(sourceTx.chain || "").trim().toLowerCase(),
+        minConfirmations: Number(sourceTx.minConfirmations || 1),
+        txid: String(sourceTx.txid || "").trim().toLowerCase(),
+      }
+    : null;
+
+  const callEnvelope = canonicalSourceTx
+    ? {
+        appName: app.name,
+        action: actionName,
+        nonce: String(nonce || ""),
+        params: safeParams,
+        sourceTx: canonicalSourceTx,
+      }
+    : {
+        appName: app.name,
+        action: actionName,
+        nonce: String(nonce || ""),
+        params: safeParams,
+      };
   const callHash = sha256Hex(canonicalJson(callEnvelope));
 
   const validSharesByNode = new Map();
@@ -392,12 +411,19 @@ function evaluateAppCall({
       rejectedReasons.push({ nodePubkey: pk, reason: "call_hash_mismatch" });
       continue;
     }
-    const signable = canonicalJson({
-      callHash,
-      nodePubkey: pk,
-      verifiedChains: share.verifiedChains || {},
-    });
-    if (!verifyWithHpPubkey(signable, sig, pk)) {
+    const signableObj = canonicalSourceTx
+      ? {
+          callHash,
+          nodePubkey: pk,
+          verifiedChains: share.verifiedChains || {},
+          verifiedSourceTx: share.verifiedSourceTx || null,
+        }
+      : {
+          callHash,
+          nodePubkey: pk,
+          verifiedChains: share.verifiedChains || {},
+        };
+    if (!verifyWithHpPubkey(canonicalJson(signableObj), sig, pk)) {
       rejectedReasons.push({ nodePubkey: pk, reason: "invalid_ed25519_signature" });
       continue;
     }
@@ -405,6 +431,7 @@ function evaluateAppCall({
       nodePubkey: pk,
       signature: sig,
       verifiedChains: share.verifiedChains || {},
+      verifiedSourceTx: share.verifiedSourceTx || null,
     });
   }
 
@@ -418,6 +445,41 @@ function evaluateAppCall({
       unlSize: unlSet.size,
       rejectedReasons,
     };
+  }
+
+  // If a source L1 transaction proof was requested, require >= required UNL validators to agree on exact canonical proof
+  let agreedSourceTx = null;
+  if (canonicalSourceTx) {
+    const buckets = new Map();
+    for (const pk of sortedSigners) {
+      const stx = validSharesByNode.get(pk).verifiedSourceTx;
+      if (!stx || stx.verified !== true) continue;
+      if (
+        String(stx.chain || "").toLowerCase() !== canonicalSourceTx.chain ||
+        String(stx.txid || "").toLowerCase() !== canonicalSourceTx.txid
+      ) {
+        continue;
+      }
+      const key = canonicalJson(stx);
+      if (!buckets.has(key)) buckets.set(key, { count: 0, sample: stx, signers: [] });
+      const b = buckets.get(key);
+      b.count += 1;
+      b.signers.push(pk);
+    }
+    let winner = null;
+    for (const [key, bucket] of [...buckets.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+      if (!winner || bucket.count > winner.count) winner = bucket;
+    }
+    if (!winner || winner.count < required) {
+      return {
+        ok: false,
+        error: "source_tx_quorum_not_met",
+        agreeingSigners: winner ? winner.count : 0,
+        requiredQuorum: required,
+        unlSize: unlSet.size,
+      };
+    }
+    agreedSourceTx = JSON.parse(canonicalJson(winner.sample));
   }
 
   // Synthesize deterministic quorum-verified chain summaries from sorted co-signers
@@ -457,11 +519,13 @@ function evaluateAppCall({
     params: JSON.parse(canonicalJson(safeParams)),
     nonce: callEnvelope.nonce,
     verifiedChains: consensusVerifiedChains,
+    verifiedSourceTx: agreedSourceTx,
     quorum: quorum ? JSON.parse(canonicalJson(quorum)) : null,
     lclSeqNo: Number(lclSeqNo || 0),
     lclHash: String(lclHash || ""),
     timestamp: Number(timestamp || 0),
     signers: sortedSigners,
+    unlPubkeys: unlPubkeys.map((k) => String(k).trim().toLowerCase()).sort(),
     unlSize: unlSet.size,
     requiredQuorum: required,
     helpers: { canonicalJson, sha256Hex },
@@ -825,6 +889,7 @@ const sovereignMeshContract = async (ctx) => {
           action: req.action,
           params: req.params,
           nonce: req.nonce,
+          sourceTx: req.sourceTx || null,
           peerAppSignatures: req.peerAppSignatures,
           unlPubkeys: unlList,
           supportedChains: enabledChains,

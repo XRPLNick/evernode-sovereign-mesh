@@ -129,17 +129,41 @@ async function substrateRpc(endpoint, method, params = [], timeoutMs = 8000) {
 }
 
 /**
- * 1. Bitcoin: local bitcoind v28.1 P2P validating node + 80-byte raw header double-SHA256 PoW check
+ * Decode OP_RETURN pushdata bytes from a Bitcoin scriptPubKey hex string.
  */
-export async function verifyBitcoinLocal({
-  rpcPort = 38332,
-  rpcUser = "mesh",
-  rpcPass = "",
-  network = "signet",
-} = {}) {
-  const started = Date.now();
+export function decodeOpReturnHex(scriptPubKeyHex) {
+  const hex = String(scriptPubKeyHex || "").trim().toLowerCase();
+  if (!hex.startsWith("6a") || hex.length < 4) return null;
+  const buf = Buffer.from(hex, "hex");
+  if (buf.length < 2 || buf[0] !== 0x6a) return null;
+
+  let offset = 1;
+  let dataLen = 0;
+  const op = buf[offset];
+  if (op <= 0x4b) {
+    dataLen = op;
+    offset += 1;
+  } else if (op === 0x4c && offset + 1 < buf.length) {
+    dataLen = buf[offset + 1];
+    offset += 2;
+  } else if (op === 0x4d && offset + 2 < buf.length) {
+    dataLen = buf.readUInt16LE(offset + 1);
+    offset += 3;
+  } else {
+    return null;
+  }
+
+  if (offset + dataLen > buf.length) return null;
+  const payload = buf.subarray(offset, offset + dataLen);
+  return {
+    hex: payload.toString("hex"),
+    utf8: payload.toString("utf8"),
+  };
+}
+
+function createBitcoinRpcCaller({ rpcPort = 38332, rpcUser = "mesh", rpcPass = "" }) {
   const auth = Buffer.from(`${rpcUser}:${rpcPass}`).toString("base64");
-  const rpcCall = async (method, params = []) => {
+  return async (method, params = [], timeoutMs = 6000) => {
     const data = await fetchJson(
       `http://127.0.0.1:${rpcPort}/`,
       {
@@ -150,11 +174,30 @@ export async function verifyBitcoinLocal({
         },
         body: JSON.stringify({ jsonrpc: "1.0", id: "mesh", method, params }),
       },
-      5000
+      timeoutMs
     );
     if (data.error) throw new Error(data.error.message || JSON.stringify(data.error));
     return data.result;
   };
+}
+
+/**
+ * 1. Bitcoin: local bitcoind v28.1 P2P validating node + 80-byte raw header double-SHA256 PoW check.
+ * When `requireFullSync` is true (default), requires `initialblockdownload === false` AND `blocks >= headers`.
+ */
+export async function verifyBitcoinLocal({
+  rpcPort = 38332,
+  rpcUser = "mesh",
+  rpcPass = "",
+  network = "signet",
+  requireFullSync = true,
+  assumeValid = false,
+} = {}) {
+  const started = Date.now();
+  const rpcCall = createBitcoinRpcCaller({ rpcPort, rpcUser, rpcPass });
+  const proofMethod = !assumeValid
+    ? "bitcoind-v28.1-p2p+full-sync+assumevalid=0+double-sha256-pow"
+    : "bitcoind-v28.1-p2p+double-sha256-pow";
 
   try {
     const [chainInfo, netInfo] = await Promise.all([rpcCall("getblockchaininfo"), rpcCall("getnetworkinfo")]);
@@ -168,13 +211,23 @@ export async function verifyBitcoinLocal({
     const connections = Number(netInfo.connections || 0);
     const headers = Number(chainInfo.headers || 0);
     const blocks = Number(chainInfo.blocks || 0);
-    const verified = Boolean(connections >= 1 && headers >= 1 && hashMatches && pow.powValid);
+    const initialBlockDownload = Boolean(chainInfo.initialblockdownload);
+    const blockSyncPct = headers > 0 ? Number(((blocks / headers) * 100).toFixed(2)) : 0;
+    const txVerificationProgressPct = Number((Number(chainInfo.verificationprogress || 0) * 100).toFixed(2));
+    const fullySynced = Boolean(!initialBlockDownload && headers > 0 && blocks >= headers);
+    const verified = Boolean(
+      connections >= 1 &&
+        headers >= 1 &&
+        hashMatches &&
+        pow.powValid &&
+        (!requireFullSync || fullySynced)
+    );
 
     return {
       chain: "bitcoin",
       network: chainInfo.chain || network,
       verified,
-      proofMethod: "bitcoind-v28.1-p2p+double-sha256-pow",
+      proofMethod,
       height: blocks,
       headers,
       bestHash,
@@ -184,8 +237,13 @@ export async function verifyBitcoinLocal({
       hashMatches,
       p2pPeers: connections,
       pruned: Boolean(chainInfo.pruned),
-      initialBlockDownload: Boolean(chainInfo.initialblockdownload),
-      verificationProgress: Number((Number(chainInfo.verificationprogress || 0) * 100).toFixed(2)),
+      initialBlockDownload,
+      fullySynced,
+      requireFullSync: Boolean(requireFullSync),
+      assumeValidDisabled: !assumeValid,
+      blockSyncPct,
+      txVerificationProgressPct,
+      verificationProgress: txVerificationProgressPct,
       blockTime: headerObj?.time || pow.timestamp,
       latencyMs: Date.now() - started,
       checkedAt: new Date().toISOString(),
@@ -195,10 +253,120 @@ export async function verifyBitcoinLocal({
       chain: "bitcoin",
       network,
       verified: false,
-      proofMethod: "bitcoind-v28.1-p2p+double-sha256-pow",
+      proofMethod,
+      requireFullSync: Boolean(requireFullSync),
+      assumeValidDisabled: !assumeValid,
       error: err.message,
       latencyMs: Date.now() - started,
       checkedAt: new Date().toISOString(),
+    };
+  }
+}
+
+/**
+ * Cryptographically verify a Bitcoin transaction's inclusion inside `blockHash` directly against
+ * the local pruned `bitcoind` (`-prune=550`, `-txindex=0`) via `getrawtransaction(txid, true, blockHash)`
+ * + `gettxoutproof([txid], blockHash)`.
+ */
+export async function verifyBitcoinTxInclusion({
+  rpcPort = 38332,
+  rpcUser = "mesh",
+  rpcPass = "",
+  network = "signet",
+  txid,
+  blockHash,
+  minConfirmations = 1,
+  requireFullSync = true,
+} = {}) {
+  const cleanTxid = String(txid || "").trim().toLowerCase();
+  const cleanBlockHash = String(blockHash || "").trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(cleanTxid) || !/^[0-9a-f]{64}$/.test(cleanBlockHash)) {
+    return { verified: false, chain: "bitcoin", error: "invalid_txid_or_blockhash" };
+  }
+
+  const rpcCall = createBitcoinRpcCaller({ rpcPort, rpcUser, rpcPass });
+  try {
+    const chainInfo = await rpcCall("getblockchaininfo");
+    const blocks = Number(chainInfo.blocks || 0);
+    const headers = Number(chainInfo.headers || 0);
+    const fullySynced = Boolean(!chainInfo.initialblockdownload && headers > 0 && blocks >= headers);
+    if (requireFullSync && !fullySynced) {
+      return {
+        verified: false,
+        chain: "bitcoin",
+        error: "bitcoin_not_fully_synced",
+        blocks,
+        headers,
+      };
+    }
+
+    const [txObj, merkleProofHex, headerObj] = await Promise.all([
+      rpcCall("getrawtransaction", [cleanTxid, true, cleanBlockHash], 8000),
+      rpcCall("gettxoutproof", [[cleanTxid], cleanBlockHash], 8000),
+      rpcCall("getblockheader", [cleanBlockHash, true], 6000),
+    ]);
+
+    if (!txObj || String(txObj.txid || "").toLowerCase() !== cleanTxid) {
+      return { verified: false, chain: "bitcoin", error: "txid_mismatch_in_block" };
+    }
+    if (!merkleProofHex || typeof merkleProofHex !== "string" || merkleProofHex.length < 160) {
+      return { verified: false, chain: "bitcoin", error: "invalid_merkle_proof" };
+    }
+
+    const confirmations = Number(txObj.confirmations ?? headerObj?.confirmations ?? 0);
+    const reqConf = Math.max(1, Number(minConfirmations || 1));
+    if (confirmations < reqConf) {
+      return {
+        verified: false,
+        chain: "bitcoin",
+        error: "insufficient_confirmations",
+        confirmations,
+        requiredConfirmations: reqConf,
+      };
+    }
+
+    const outputs = [];
+    let opReturnHex = null;
+    let opReturnUtf8 = null;
+    for (const v of Array.isArray(txObj.vout) ? txObj.vout : []) {
+      const hex = String(v?.scriptPubKey?.hex || "").toLowerCase();
+      const decodedOpRet = hex.startsWith("6a") ? decodeOpReturnHex(hex) : null;
+      if (decodedOpRet && opReturnUtf8 === null) {
+        opReturnHex = decodedOpRet.hex;
+        opReturnUtf8 = decodedOpRet.utf8;
+      }
+      outputs.push({
+        n: Number(v.n || 0),
+        valueSats: Math.round(Number(v.value || 0) * 1e8),
+        type: String(v?.scriptPubKey?.type || ""),
+        address: v?.scriptPubKey?.address ? String(v.scriptPubKey.address) : null,
+        hex,
+      });
+    }
+
+    return {
+      verified: true,
+      chain: "bitcoin",
+      network: String(chainInfo.chain || network),
+      txid: cleanTxid,
+      blockHash: cleanBlockHash,
+      blockHeight: Number(headerObj?.height || 0),
+      confirmations,
+      minConfirmationsMet: confirmations >= reqConf,
+      merkleRoot: String(headerObj?.merkleroot || "").toLowerCase(),
+      merkleProofBytes: Math.floor(merkleProofHex.length / 2),
+      outputs,
+      opReturnHex,
+      opReturnUtf8,
+    };
+  } catch (err) {
+    return {
+      verified: false,
+      chain: "bitcoin",
+      network,
+      txid: cleanTxid,
+      blockHash: cleanBlockHash,
+      error: err.message,
     };
   }
 }

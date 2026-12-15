@@ -1,8 +1,10 @@
 .env
 .evernode-*.json
+.btc-signet-wallet.json
 .local-mesh/
 node_modules/
 cli/node_modules/
 contract/node_modules/
 container/node_modules/
 *.log
+*.log.1

@@ -1,0 +1,40 @@
+{
+  "name": "btc-signet-xahau-stellar-5node",
+  "version": "2.1.0",
+  "chains": [
+    "bitcoin",
+    "ethereum",
+    "cardano",
+    "stellar",
+    "midnight",
+    "xahau"
+  ],
+  "validators": 5,
+  "consensus": {
+    "threshold": 80,
+    "roundtimeMs": 2000
+  },
+  "chainOptions": {
+    "bitcoin": {
+      "requireFullSync": true,
+      "assumeValid": false
+    }
+  },
+  "deployment": {
+    "mode": "public",
+    "pinnedHosts": [],
+    "minRamMb": 3000,
+    "minDiskMb": 15000,
+    "minReputation": 200,
+    "maxFeeEvr": 0.02,
+    "distinctIpPreferred": true,
+    "distinctIpRequired": true,
+    "distinctSubnet16Required": true,
+    "distinctRootDomainRequired": true,
+    "distinctAsnRequired": true,
+    "bitcoinNetwork": "signet"
+  },
+  "app": {
+    "entry": "./examples/btc-xahau-stellar-bridge/app.cjs"
+  }
+}

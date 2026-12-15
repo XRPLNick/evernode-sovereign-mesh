@@ -8,6 +8,7 @@
  */
 
 const { BUILTIN_CHAIN_IDS, listRegisteredChainIds } = require("../adapters/specs.cjs");
+const settlementBuilders = require("./settlement/tx-builders.cjs");
 
 const XAHAU_CLASSIC_ADDR_RE = /^r[1-9A-HJ-NP-Za-km-z]{24,35}$/;
 const MESH_NAME_RE = /^[a-z0-9][a-z0-9-_]{1,62}$/;
@@ -21,6 +22,12 @@ const DEFAULT_MESH_CONFIG = Object.freeze({
     threshold: 66,
     roundtimeMs: 2000,
   },
+  chainOptions: {
+    bitcoin: {
+      requireFullSync: true,
+      assumeValid: false,
+    },
+  },
   deployment: {
     mode: "public",
     pinnedHosts: [],
@@ -30,6 +37,9 @@ const DEFAULT_MESH_CONFIG = Object.freeze({
     maxFeeEvr: 0.05,
     distinctIpPreferred: true,
     distinctIpRequired: false,
+    distinctSubnet16Required: false,
+    distinctRootDomainRequired: false,
+    distinctAsnRequired: false,
     bitcoinNetwork: "signet",
   },
   app: {
@@ -64,6 +74,8 @@ function normalizeRawMeshConfig(raw = {}) {
   const consensus = src.consensus && typeof src.consensus === "object" ? src.consensus : {};
   const deployment = src.deployment && typeof src.deployment === "object" ? src.deployment : {};
   const app = src.app && typeof src.app === "object" ? src.app : {};
+  const chainOptions = src.chainOptions && typeof src.chainOptions === "object" ? src.chainOptions : {};
+  const btcOpts = chainOptions.bitcoin && typeof chainOptions.bitcoin === "object" ? chainOptions.bitcoin : {};
 
   const chains = Array.isArray(src.chains)
     ? src.chains.map((c) => String(c || "").trim().toLowerCase()).filter(Boolean)
@@ -82,6 +94,19 @@ function normalizeRawMeshConfig(raw = {}) {
       threshold: Number(consensus.threshold ?? DEFAULT_MESH_CONFIG.consensus.threshold),
       roundtimeMs: Number(consensus.roundtimeMs ?? DEFAULT_MESH_CONFIG.consensus.roundtimeMs),
     },
+    chainOptions: {
+      ...chainOptions,
+      bitcoin: {
+        requireFullSync:
+          btcOpts.requireFullSync !== undefined
+            ? Boolean(btcOpts.requireFullSync)
+            : DEFAULT_MESH_CONFIG.chainOptions.bitcoin.requireFullSync,
+        assumeValid:
+          btcOpts.assumeValid !== undefined
+            ? Boolean(btcOpts.assumeValid)
+            : DEFAULT_MESH_CONFIG.chainOptions.bitcoin.assumeValid,
+      },
+    },
     deployment: {
       mode: String(deployment.mode ?? DEFAULT_MESH_CONFIG.deployment.mode).trim().toLowerCase(),
       pinnedHosts,
@@ -97,6 +122,18 @@ function normalizeRawMeshConfig(raw = {}) {
         deployment.distinctIpRequired !== undefined
           ? Boolean(deployment.distinctIpRequired)
           : DEFAULT_MESH_CONFIG.deployment.distinctIpRequired,
+      distinctSubnet16Required:
+        deployment.distinctSubnet16Required !== undefined
+          ? Boolean(deployment.distinctSubnet16Required)
+          : DEFAULT_MESH_CONFIG.deployment.distinctSubnet16Required,
+      distinctRootDomainRequired:
+        deployment.distinctRootDomainRequired !== undefined
+          ? Boolean(deployment.distinctRootDomainRequired)
+          : DEFAULT_MESH_CONFIG.deployment.distinctRootDomainRequired,
+      distinctAsnRequired:
+        deployment.distinctAsnRequired !== undefined
+          ? Boolean(deployment.distinctAsnRequired)
+          : DEFAULT_MESH_CONFIG.deployment.distinctAsnRequired,
       bitcoinNetwork: String(deployment.bitcoinNetwork ?? DEFAULT_MESH_CONFIG.deployment.bitcoinNetwork)
         .trim()
         .toLowerCase(),
@@ -300,4 +337,5 @@ module.exports = {
   defineMeshConfig,
   validateMeshApp,
   defineMeshApp,
+  settlement: settlementBuilders,
 };

@@ -21,12 +21,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Run cryptographic, SDK, adapter & HotPocket BFT contract unit tests
+      - name: Run cryptographic, SDK, adapter, settlement & HotPocket BFT contract unit tests
         run: node --test tests/*.test.mjs
       - name: Syntax check SDK, adapters, container, contract, CLI, scripts & examples
         run: |
           set -e
-          for f in sdk/*.mjs sdk/*.cjs adapters/*.mjs adapters/*.cjs container/*.mjs contract/*.js contract/*.cjs cli/*.mjs scripts/*.mjs examples/*/*.cjs; do
+          for f in sdk/*.mjs sdk/*.cjs sdk/settlement/*.mjs sdk/settlement/*.cjs adapters/*.mjs adapters/*.cjs container/*.mjs contract/*.js contract/*.cjs cli/*.mjs scripts/*.mjs examples/*/*.cjs; do
             node --check "$f"
           done
       - name: Validate reference mesh.json manifests and custom apps
@@ -35,6 +35,7 @@ jobs:
           node cli/sovereign-mesh.mjs validate --config examples/flagship-6chain/mesh.json
           node cli/sovereign-mesh.mjs validate --config examples/flagship-5chain/mesh.json
           node cli/sovereign-mesh.mjs validate --config examples/eth-midnight-guard/mesh.json
+          node cli/sovereign-mesh.mjs validate --config examples/btc-xahau-stellar-bridge/mesh.json
 
   build-and-push:
     needs: test
@@ -42,8 +43,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set lowercase image repository
-        run: echo "IMAGE_LOWER=$(echo '${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
+      - name: Set lowercase image repository and check Docker Hub secrets
+        env:
+          DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          IMAGE_LOWER="$(echo '${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}' | tr '[:upper:]' '[:lower:]')"
+          echo "IMAGE_LOWER=${IMAGE_LOWER}" >> "$GITHUB_ENV"
+          TAGS="${IMAGE_LOWER}:latest,${IMAGE_LOWER}:sha-${{ github.sha }}"
+          if [[ -n "${DH_USER}" && -n "${DH_TOKEN}" ]]; then
+            echo "DOCKERHUB_ENABLED=true" >> "$GITHUB_ENV"
+            TAGS="${TAGS},docker.io/${DH_USER}/evernode-sovereign-mesh:latest,docker.io/${DH_USER}/evernode-sovereign-mesh:sha-${{ github.sha }}"
+          else
+            echo "DOCKERHUB_ENABLED=false" >> "$GITHUB_ENV"
+          fi
+          echo "IMAGE_TAGS=${TAGS}" >> "$GITHUB_ENV"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -55,14 +69,19 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Log in to Docker Hub (unlocks Sashimono v1.0.0 Evernode hosts)
+        if: env.DOCKERHUB_ENABLED == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
       - name: Build and push Sovereign Mesh image
         uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64
           push: true
-          tags: |
-            ${{ env.IMAGE_LOWER }}:latest
-            ${{ env.IMAGE_LOWER }}:sha-${{ github.sha }}
+          tags: ${{ env.IMAGE_TAGS }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

@@ -278,15 +278,26 @@ export async function runMeshBenchmark({
       postStatuses.every((st) => st.consensus?.appCertificates?.some((c) => c.certificateId === lastAppCertId))
   );
 
-  // 6. Resource footprint across all nodes (post-benchmark)
+  // 6. Resource footprint across all nodes (post-benchmark — full cgroup v2 breakdown + per-process VmRSS)
   const resourcesPerNode = postStatuses.map((st, idx) => ({
     node: st.nodeLabel || `node-${idx + 1}`,
     lclSeqNo: Number(st.hotpocket?.lclSeqNo || 0),
     memoryUsedMb: Number(st.resources?.memoryUsedMb || 0),
+    memoryPeakMb: st.resources?.memoryPeakMb ?? null,
+    anonMb: Number(st.resources?.anonMb || 0),
+    fileCacheMb: Number(st.resources?.fileCacheMb || 0),
+    kernelMb: Number(st.resources?.kernelMb || 0),
+    processVmRssTotalMb: Number(st.resources?.processVmRssMb?.total || 0),
+    processVmRssMb: st.resources?.processVmRssMb || {},
+    cpuUsageSec: Number(st.resources?.cpuUsageSec || 0),
     meshDiskMb: Number(st.resources?.meshDiskMb || 0),
+    diskBreakdownMb: st.resources?.diskBreakdownMb || {},
   }));
   const totalRamMb = Number(resourcesPerNode.reduce((s, n) => s + n.memoryUsedMb, 0).toFixed(1));
   const avgRamMb = Number((totalRamMb / resourcesPerNode.length).toFixed(1));
+  const avgAnonMb = Number((resourcesPerNode.reduce((s, n) => s + n.anonMb, 0) / resourcesPerNode.length).toFixed(1));
+  const avgFileCacheMb = Number((resourcesPerNode.reduce((s, n) => s + n.fileCacheMb, 0) / resourcesPerNode.length).toFixed(1));
+  const avgRssMb = Number((resourcesPerNode.reduce((s, n) => s + n.processVmRssTotalMb, 0) / resourcesPerNode.length).toFixed(1));
   const totalDiskMb = Number(resourcesPerNode.reduce((s, n) => s + n.meshDiskMb, 0).toFixed(1));
   const avgDiskMb = Number((totalDiskMb / resourcesPerNode.length).toFixed(1));
 
@@ -332,6 +343,9 @@ export async function runMeshBenchmark({
     resources: {
       perNode: resourcesPerNode,
       avgRamMb,
+      avgAnonMb,
+      avgFileCacheMb,
+      avgRssMb,
       totalRamMb,
       avgDiskMb,
       totalDiskMb,
@@ -360,7 +374,10 @@ export function formatBenchmarkMarkdown(r) {
     .join("\n");
 
   const nodeRows = r.resources.perNode
-    .map((n) => `| \`${n.node}\` | #${n.lclSeqNo} | ${n.memoryUsedMb} MB | ${n.meshDiskMb} MB |`)
+    .map(
+      (n) =>
+        `| \`${n.node}\` | #${n.lclSeqNo} | ${n.memoryUsedMb} MB | ${n.memoryPeakMb ?? "—"} MB | ${n.anonMb} MB | ${n.fileCacheMb} MB | ${n.kernelMb} MB | ${n.processVmRssTotalMb} MB | ${n.meshDiskMb} MB (logs: ${n.diskBreakdownMb?.logs ?? "—"} MB) |`
+    )
     .join("\n");
 
   const c = r.bftCommitBenchmarks.coordinateIntent;
@@ -412,11 +429,11 @@ End-to-end wall-clock latency includes: (a) local Ed25519 signature share genera
 
 ## 3. Container Memory & Disk Footprint (All ${r.cluster.enabledChains.length} Chains Active Simultaneously)
 
-| Validator Container | HotPocket LCL | Container RAM (cgroup) | Persistent Mesh Disk (\`/contract/mesh\`) |
-| :--- | :---: | ---: | ---: |
+| Validator Container | HotPocket LCL | cgroup Total | cgroup Peak | Anon Heap | File Page Cache | Kernel | Sum Process VmRSS | Persistent Disk (\`/contract/mesh\`) |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 ${nodeRows}
-| **Average per Validator** | — | **${r.resources.avgRamMb} MB** | **${r.resources.avgDiskMb} MB** |
-| **Cluster Total (${r.cluster.nodes} Nodes)** | — | **${r.resources.totalRamMb} MB** | **${r.resources.totalDiskMb} MB** |
+| **Average per Validator** | — | **${r.resources.avgRamMb} MB** | — | **${r.resources.avgAnonMb} MB** | **${r.resources.avgFileCacheMb} MB** | — | **${r.resources.avgRssMb} MB** | **${r.resources.avgDiskMb} MB** |
+| **Cluster Total (${r.cluster.nodes} Nodes)** | — | **${r.resources.totalRamMb} MB** | — | — | — | — | — | **${r.resources.totalDiskMb} MB** |
 
 > **Selective Daemon Savings:** Because \`supervisor.mjs\` ONLY launches \`bitcoind\` when \`"bitcoin"\` is in \`mesh.json\` and ONLY launches \`helios\` when \`"ethereum"\` is in \`mesh.json\`, a lightweight 3-chain network like \`examples/eth-midnight-guard\` (\`["ethereum", "midnight", "xahau"]\`) avoids running \`bitcoind\` entirely, fitting comfortably inside 1.5 GB Evernode micro-leases.
 
