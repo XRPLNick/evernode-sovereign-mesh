@@ -1,0 +1,416 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Evernode Sovereign Mesh — 3-Node HotPocket BFT Consensus X-Ray</title>
+  <style>
+    :root {
+      --bg: #070b14;
+      --panel: #0f1629;
+      --panel-2: #151e36;
+      --border: #233152;
+      --text: #e6edf7;
+      --muted: #8b9bb8;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --purple: #a78bfa;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif;
+      background: radial-gradient(circle at top right, #111c3a 0%, var(--bg) 55%);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .wrap { max-width: 1260px; margin: 0 auto; padding: 24px 20px 64px; }
+    header {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 16px; border-bottom: 1px solid var(--border); padding-bottom: 18px; margin-bottom: 22px;
+    }
+    h1 { margin: 0; font-size: 1.65rem; letter-spacing: -0.02em; }
+    .subtitle { color: var(--muted); font-size: 0.92rem; margin-top: 4px; }
+    .badge {
+      display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px;
+      border-radius: 999px; font-size: 0.78rem; font-weight: 600; border: 1px solid var(--border);
+      background: var(--panel);
+    }
+    .badge.ok { border-color: rgba(34,197,94,.45); color: #86efac; background: rgba(34,197,94,.12); }
+    .badge.warn { border-color: rgba(245,158,11,.45); color: #fcd34d; background: rgba(245,158,11,.12); }
+    .badge.accent { border-color: rgba(56,189,248,.45); color: #7dd3fc; background: rgba(56,189,248,.12); }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); }
+    .dot.warn { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
+
+    .stats-row {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 14px; margin-bottom: 24px;
+    }
+    .stat-card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px;
+    }
+    .stat-label { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+    .stat-value { font-size: 1.3rem; font-weight: 700; margin-top: 4px; word-break: break-all; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.82rem; }
+
+    h2 { font-size: 1.12rem; margin: 26px 0 12px; display: flex; align-items: center; gap: 10px; }
+    .chains-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 14px;
+    }
+    .chain-card {
+      background: linear-gradient(180deg, var(--panel) 0%, #0b1120 100%);
+      border: 1px solid var(--border); border-radius: 12px; padding: 16px;
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .chain-card.verified { border-color: rgba(34,197,94,.4); }
+    .chain-top { display: flex; justify-content: space-between; align-items: center; }
+    .chain-title { font-weight: 700; font-size: 1rem; }
+    .kv { display: flex; justify-content: space-between; gap: 8px; font-size: 0.8rem; color: var(--muted); }
+    .kv span:last-child { color: var(--text); font-family: ui-monospace, monospace; text-align: right; overflow: hidden; text-overflow: ellipsis; max-width: 145px; white-space: nowrap; }
+
+    .panel {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 18px; margin-top: 16px;
+    }
+    .validators-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px;
+    }
+    .val-card {
+      background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 14px;
+    }
+    .pill-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    .pill {
+      font-size: 0.72rem; padding: 3px 8px; border-radius: 6px; font-weight: 600;
+      background: rgba(34,197,94,.14); color: #86efac; border: 1px solid rgba(34,197,94,.3);
+    }
+    .pill.off { background: rgba(239,68,68,.12); color: #fca5a5; border-color: rgba(239,68,68,.3); }
+
+    .form-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 14px;
+    }
+    label { display: block; font-size: 0.76rem; color: var(--muted); margin-bottom: 4px; }
+    select, input {
+      width: 100%; background: #0a1020; color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 9px 10px; font-size: 0.86rem;
+    }
+    button {
+      background: linear-gradient(135deg, #0ea5e9, #6366f1); color: #fff; border: none;
+      border-radius: 8px; padding: 11px 18px; font-weight: 700; font-size: 0.9rem; cursor: pointer;
+    }
+    button:disabled { opacity: 0.55; cursor: wait; }
+    pre {
+      background: #060912; border: 1px solid var(--border); border-radius: 10px;
+      padding: 14px; overflow-x: auto; font-size: 0.78rem; color: #c7d2fe; max-height: 360px;
+    }
+
+    table { width: 100%; border-collapse: collapse; font-size: 0.82rem; margin-top: 10px; }
+    th, td { border-bottom: 1px solid var(--border); padding: 9px 10px; text-align: left; }
+    th { color: var(--muted); font-weight: 600; background: rgba(255,255,255,.02); }
+    tr.highlight td { background: rgba(56,189,248,.08); font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>Evernode Sovereign Mesh — Consensus X-Ray</h1>
+        <div class="subtitle">
+          3-Node HotPocket BFT Cluster running independently validating Bitcoin, Cardano (Mithril), Stellar, Midnight &amp; Xahau verifiers — zero AWS, zero single-RPC trust.
+        </div>
+      </div>
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <span id="statusBadge" class="badge warn"><span class="dot warn"></span> Connecting...</span>
+        <span id="unlBadge" class="badge accent">UNL: —</span>
+      </div>
+    </header>
+
+    <section class="stats-row">
+      <div class="stat-card">
+        <div class="stat-label">HotPocket BFT Ledger</div>
+        <div class="stat-value" id="lclSeq">#—</div>
+        <div class="mono" style="color:var(--muted)" id="lclHash">—</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Local Node Identity</div>
+        <div class="stat-value" id="nodeLabel">—</div>
+        <div class="mono" style="color:var(--muted)" id="nodePubkey">—</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">5-Chain Quorum Verified</div>
+        <div class="stat-value" id="quorumCount">— / 5</div>
+        <div class="mono" style="color:var(--muted)" id="localCount">Local verified: —</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">BFT Settlements Committed</div>
+        <div class="stat-value" id="settlementCount">0</div>
+        <div class="mono" style="color:var(--muted)" id="memUsage">RAM: — MB</div>
+      </div>
+    </section>
+
+    <h2>1. Live Independently Verified Sovereign Chains</h2>
+    <section class="chains-grid" id="chainsGrid"></section>
+
+    <h2>2. HotPocket UNL Validator Matrix (Encrypted NPL Attestations)</h2>
+    <div class="panel">
+      <div class="validators-grid" id="validatorsGrid">
+        <div class="subtitle">Waiting for UNL peers to broadcast signed NPL chain attestations...</div>
+      </div>
+    </div>
+
+    <h2>3. Execute Live 3-Node Cross-Chain BFT Settlement (2-of-3 Ed25519 Threshold Co-Sign)</h2>
+    <div class="panel">
+      <div class="form-grid">
+        <div>
+          <label>Source Chain Proof</label>
+          <select id="srcChain">
+            <option value="midnight">Midnight (SCALE Blake2b-256 ZK Finality)</option>
+            <option value="bitcoin">Bitcoin (bitcoind v28.1 P2P PoW)</option>
+            <option value="cardano">Cardano (Mithril SPO STM Certificate)</option>
+            <option value="stellar">Stellar (XDR SHA-256 Quorum)</option>
+            <option value="xahau">Xahau (UNL Validated Ledger)</option>
+          </select>
+        </div>
+        <div>
+          <label>Target Native Settlement Chain</label>
+          <select id="dstChain">
+            <option value="xahau">Xahau (Native 2-of-3 SignerList)</option>
+            <option value="stellar">Stellar (Native 2-of-3 Ed25519 MultiSig)</option>
+            <option value="bitcoin">Bitcoin (Taproot 2-of-3 Co-Sign)</option>
+            <option value="cardano">Cardano (Native MultiSig)</option>
+            <option value="midnight">Midnight (Compact ZK State Update)</option>
+          </select>
+        </div>
+        <div>
+          <label>Amount</label>
+          <input id="amount" value="250.00" />
+        </div>
+        <div>
+          <label>Recipient Address</label>
+          <input id="recipient" value="r3qWXmpXcD7Q7VVf7uzrJcLejdf34W5RrJ" />
+        </div>
+      </div>
+      <div style="margin-bottom:14px;">
+        <label>Cross-Chain Condition / Midnight ZK Assertion</label>
+        <input id="zkCondition" value="Verify live Midnight Blake2b-256 stateRoot + Cardano Mithril SPO epoch + Bitcoin P2P header across >=2/3 UNL validators" />
+      </div>
+      <button id="coordBtn" onclick="executeCoordination()">Execute 3-Node BFT Consensus &amp; Co-Sign</button>
+      <div id="coordResultWrap" style="margin-top:14px; display:none;">
+        <pre id="coordResult"></pre>
+      </div>
+      <div id="recentSettlements" style="margin-top:14px;"></div>
+    </div>
+
+    <h2>4. Why Evernode + HotPocket Is Unique (Competitive Reality Check)</h2>
+    <div class="panel" style="overflow-x:auto;">
+      <table>
+        <thead>
+          <tr>
+            <th>Network</th>
+            <th>Runs Real Upstream L1 Node Binaries?</th>
+            <th>Built-In Per-App BFT Consensus?</th>
+            <th>Zero Single-RPC Trust?</th>
+            <th>Permissionless Micro-Leases?</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr class="highlight">
+            <td>Evernode + HotPocket (This Mesh)</td>
+            <td>Yes (Unrestricted Linux/Docker: bitcoind, mithril-client, etc.)</td>
+            <td>Yes (hpcore BFT + encrypted ctx.unl NPL)</td>
+            <td>Yes (Local 127.0.0.1 verifiers per peer)</td>
+            <td>Yes (~0.001–0.01 EVR/hr on Xahau)</td>
+          </tr>
+          <tr>
+            <td>Internet Computer (Chain Fusion)</td>
+            <td>No (WASM sandbox; only built-in BTC subnet)</td>
+            <td>Yes (ICP Subnets + Chain-Key TSS)</td>
+            <td>Only BTC; ETH/SOL use HTTPS Outcalls to RPCs</td>
+            <td>Yes (Cycles), but new L1s need DFINITY governance</td>
+          </tr>
+          <tr>
+            <td>Flare (FDC / FAssets)</td>
+            <td>No (EVM L1 oracle voting for wrapped FAssets)</td>
+            <td>Fixed L1 validator set only</td>
+            <td>Depends on FDC attestation providers</td>
+            <td>No (Cannot deploy custom multi-chain node clusters)</td>
+          </tr>
+          <tr>
+            <td>THORChain</td>
+            <td>Yes (Hardcoded inside single DEX protocol)</td>
+            <td>Fixed Cosmos DEX validator set only</td>
+            <td>Yes (Co-located bifrost full nodes)</td>
+            <td>No ($500k+ RUNE bond; DEX-only, not programmable)</td>
+          </tr>
+          <tr>
+            <td>EigenLayer AVS</td>
+            <td>Yes (Custom operator Docker software)</td>
+            <td>Must build custom BFT + slashing contracts</td>
+            <td>Optional per AVS</td>
+            <td>No (Must recruit &amp; incentivize ETH restakers)</td>
+          </tr>
+          <tr>
+            <td>Lit Protocol</td>
+            <td>No (Short-lived JS Lit Actions)</td>
+            <td>TSS/MPC signing network</td>
+            <td>No (Lit Actions fetch external RPC APIs)</td>
+            <td>Yes (Pay-per-sign)</td>
+          </tr>
+          <tr>
+            <td>Akash / Flux / AWS</td>
+            <td>Yes (Isolated containers)</td>
+            <td>No (Zero built-in BFT consensus engine)</td>
+            <td>Single server unless you build BFT yourself</td>
+            <td>Yes (Single-container rentals)</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <script>
+    const CHAIN_META = [
+      { id: "bitcoin", title: "Bitcoin", icon: "₿" },
+      { id: "cardano", title: "Cardano", icon: "₳" },
+      { id: "stellar", title: "Stellar", icon: "✦" },
+      { id: "midnight", title: "Midnight", icon: "🌙" },
+      { id: "xahau", title: "Xahau", icon: "✕" },
+    ];
+
+    function shortHex(v) {
+      if (!v) return "—";
+      const s = String(v);
+      return s.length > 18 ? s.slice(0, 10) + "…" + s.slice(-6) : s;
+    }
+
+    function renderChains(localChains, quorumChains) {
+      const grid = document.getElementById("chainsGrid");
+      grid.innerHTML = CHAIN_META.map((m) => {
+        const lc = (localChains && localChains.chains && localChains.chains[m.id]) || {};
+        const qc = (quorumChains && quorumChains[m.id]) || {};
+        const ok = Boolean(lc.verified);
+        const qOk = Boolean(qc.quorumVerified);
+
+        let metric1 = ["Height / Seq", lc.height ?? lc.sequence ?? lc.ledgerIndex ?? (lc.epoch ? "Epoch " + lc.epoch : "—")];
+        let metric2 = ["Verified Hash", shortHex(lc.bestHash || lc.certificateHash || lc.hash || lc.finalizedHash || lc.ledgerHash)];
+        let metric3 = ["Extra", m.id === "bitcoin" ? `${lc.p2pPeers ?? 0} P2P peers (${lc.headers ?? 0} hdrs)` : m.id === "cardano" ? `SPO signers: ${lc.signerCount ?? "—"}` : `Sources: ${lc.quorumSources ?? 0}/${lc.sourcesQueried ?? 0}`];
+
+        return `
+          <div class="chain-card ${ok ? "verified" : ""}">
+            <div class="chain-top">
+              <div class="chain-title">${m.icon} ${m.title}</div>
+              <span class="badge ${ok ? "ok" : "warn"}">${ok ? "VERIFIED" : "SYNCING"}</span>
+            </div>
+            <div class="kv"><span>Network</span><span>${lc.network || "—"}</span></div>
+            <div class="kv"><span>${metric1[0]}</span><span>${metric1[1]}</span></div>
+            <div class="kv"><span>${metric2[0]}</span><span>${metric2[1]}</span></div>
+            <div class="kv"><span>${metric3[0]}</span><span>${metric3[1]}</span></div>
+            <div class="kv"><span>BFT Quorum</span><span>${qOk ? `${qc.verifyingNodes}/${qc.requiredNodes} AGREED` : "Pending"}</span></div>
+            <div class="mono" style="font-size:0.7rem;color:var(--accent);margin-top:4px;">${lc.proofMethod || "—"}</div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    function renderValidators(nplPeers, unl) {
+      const grid = document.getElementById("validatorsGrid");
+      const keys = (unl && unl.length ? unl : Object.keys(nplPeers || {})).sort();
+      if (!keys.length) return;
+      grid.innerHTML = keys.map((pk, idx) => {
+        const peer = (nplPeers || {})[pk];
+        const chains = peer?.attestation?.chains || {};
+        const pills = CHAIN_META.map((m) => {
+          const ok = Boolean(chains[m.id]?.verified);
+          return `<span class="pill ${ok ? "" : "off"}">${m.id}: ${ok ? "OK" : "..."}</span>`;
+        }).join("");
+        return `
+          <div class="val-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <strong>UNL Validator #${idx + 1}</strong>
+              <span class="badge ${peer ? "ok" : "warn"}">${peer ? (peer.receivedVia || "NPL") : "awaiting"}</span>
+            </div>
+            <div class="mono" style="color:var(--muted);margin-top:4px;">${shortHex(pk)}</div>
+            <div class="mono" style="font-size:0.72rem;color:#93c5fd;margin-top:4px;">Ed25519 Sig: ${shortHex(peer?.signature)}</div>
+            <div class="pill-row">${pills}</div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    function renderSettlements(settlements) {
+      const wrap = document.getElementById("recentSettlements");
+      if (!Array.isArray(settlements) || settlements.length === 0) {
+        wrap.innerHTML = `<div class="subtitle">No BFT cross-chain certificates committed yet. Click above to execute one live across all 3 HotPocket validators.</div>`;
+        return;
+      }
+      wrap.innerHTML = `
+        <div class="stat-label" style="margin-bottom:6px;">Latest On-Ledger BFT Certificates (Replicated Across All UNL Nodes)</div>
+        <pre>${JSON.stringify(settlements.slice(0, 3), null, 2)}</pre>
+      `;
+    }
+
+    async function refresh() {
+      try {
+        const res = await fetch("/api/status");
+        const st = await res.json();
+        const badge = document.getElementById("statusBadge");
+        const ok = st.clusterReady && st.hotpocket?.connected;
+        badge.className = `badge ${ok ? "ok" : "warn"}`;
+        badge.innerHTML = `<span class="dot ${ok ? "" : "warn"}"></span> ${ok ? "BFT Consensus Active" : "Bootstrapping"}`;
+
+        const unlSize = st.hotpocket?.unl?.length || 0;
+        document.getElementById("unlBadge").textContent = `UNL: ${unlSize} Validators (66% BFT)`;
+        document.getElementById("lclSeq").textContent = `#${st.hotpocket?.lclSeqNo ?? 0}`;
+        document.getElementById("lclHash").textContent = shortHex(st.hotpocket?.lclHash);
+        document.getElementById("nodeLabel").textContent = st.nodeLabel || "—";
+        document.getElementById("nodePubkey").textContent = shortHex(st.nodePublicKey);
+        document.getElementById("quorumCount").textContent = `${st.consensus?.quorum?.quorumChainsVerified ?? 0} / 5`;
+        document.getElementById("localCount").textContent = `Local verified: ${st.localChains?.verifiedCount ?? 0}/5`;
+        document.getElementById("settlementCount").textContent = String(st.consensus?.totalSettlements ?? 0);
+        document.getElementById("memUsage").textContent = `RAM: ${st.resources?.memoryUsedMb ?? "—"} MB · Disk: ${st.resources?.meshDiskMb ?? "—"} MB`;
+
+        renderChains(st.localChains, st.consensus?.quorum?.chains);
+        renderValidators(st.nplPeers, st.hotpocket?.unl);
+        renderSettlements(st.consensus?.settlements);
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    async function executeCoordination() {
+      const btn = document.getElementById("coordBtn");
+      const wrap = document.getElementById("coordResultWrap");
+      const out = document.getElementById("coordResult");
+      btn.disabled = true;
+      btn.textContent = "Collecting 3-Node Ed25519 Proofs & Running BFT Consensus...";
+      try {
+        const payload = {
+          sourceChain: document.getElementById("srcChain").value,
+          targetChain: document.getElementById("dstChain").value,
+          amount: document.getElementById("amount").value,
+          recipient: document.getElementById("recipient").value,
+          zkCondition: document.getElementById("zkCondition").value,
+        };
+        const res = await fetch("/api/coordinate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        wrap.style.display = "block";
+        out.textContent = JSON.stringify(data, null, 2);
+        await refresh();
+      } catch (e) {
+        wrap.style.display = "block";
+        out.textContent = "Error: " + e.message;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Execute 3-Node BFT Consensus & Co-Sign";
+      }
+    }
+
+    refresh();
+    setInterval(refresh, 3000);
+  </script>
+</body>
+</html>

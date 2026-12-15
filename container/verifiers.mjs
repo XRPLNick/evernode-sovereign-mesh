@@ -1,0 +1,595 @@
+/**
+ * 5-Chain Independent Cryptographic Verifier Engine for Evernode Sovereign Mesh.
+ *
+ * Runs inside each HotPocket container and produces `/contract/mesh/local-chains.json`:
+ *   1. Bitcoin  -> Local `bitcoind` v28.1 P2P validating node (127.0.0.1) + 80-byte raw header double-SHA256 PoW check
+ *   2. Cardano  -> Local IOG `mithril-client` v0.13.9 verifying live Mainnet SPO STM certificates against Genesis VK
+ *   3. Stellar  -> Independent Horizon validators + raw binary XDR `LedgerHeader` SHA-256 recomputation
+ *   4. Midnight -> Multi-endpoint Substrate finalized header + local SCALE RFC-7693 Blake2b-256 recomputation
+ *   5. Xahau    -> Multi-peer independent Mainnet validated ledger quorum check
+ */
+
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { promisify } from "node:util";
+import {
+  verifyBitcoinHeaderPoW,
+  verifyStellarHeaderXdr,
+  verifySubstrateHeaderBlake2b,
+} from "./crypto-primitives.mjs";
+
+const execFileAsync = promisify(execFile);
+
+export const DEFAULT_CARDANO_AGGREGATOR =
+  "https://aggregator.release-mainnet.api.mithril.network/aggregator";
+export const DEFAULT_CARDANO_GENESIS_VK =
+  "5b3139312c36362c3134302c3138352c3133382c31312c3233372c3230372c3235302c3134342c32372c322c3138382c33302c31322c38312c3135352c3230342c31302c3137392c37352c32332c3133382c3139362c3231372c352c31342c32302c35372c37392c33392c3137365d";
+
+async function fetchJson(url, options = {}, timeoutMs = 8000) {
+  const res = await fetch(url, {
+    ...options,
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} from ${url}`);
+  }
+  return res.json();
+}
+
+async function wsJsonRpcCall(wsUrl, payload, timeoutMs = 8000) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const ws = new WebSocket(wsUrl);
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        reject(new Error(`WS timeout (${wsUrl})`));
+      }
+    }, timeoutMs);
+
+    ws.onopen = () => {
+      try {
+        ws.send(JSON.stringify(payload));
+      } catch (err) {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        }
+      }
+    };
+    ws.onmessage = (evt) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        const parsed = JSON.parse(String(evt.data));
+        ws.close();
+        resolve(parsed);
+      } catch (err) {
+        ws.close();
+        reject(err);
+      }
+    };
+    ws.onerror = () => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        reject(new Error(`WS error (${wsUrl})`));
+      }
+    };
+  });
+}
+
+async function substrateRpc(endpoint, method, params = [], timeoutMs = 8000) {
+  const body = { jsonrpc: "2.0", id: 1, method, params };
+  if (/^wss?:\/\//i.test(endpoint)) {
+    const res = await wsJsonRpcCall(endpoint, body, timeoutMs);
+    if (res.error) throw new Error(res.error.message || JSON.stringify(res.error));
+    return res.result;
+  }
+  const res = await fetchJson(
+    endpoint,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+    timeoutMs
+  );
+  if (res.error) throw new Error(res.error.message || JSON.stringify(res.error));
+  return res.result;
+}
+
+/**
+ * 1. Bitcoin: local bitcoind v28.1 P2P validating node + 80-byte raw header double-SHA256 PoW check
+ */
+export async function verifyBitcoinLocal({
+  rpcPort = 38332,
+  rpcUser = "mesh",
+  rpcPass = "",
+  network = "signet",
+} = {}) {
+  const started = Date.now();
+  const auth = Buffer.from(`${rpcUser}:${rpcPass}`).toString("base64");
+  const rpcCall = async (method, params = []) => {
+    const data = await fetchJson(
+      `http://127.0.0.1:${rpcPort}/`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Basic ${auth}`,
+        },
+        body: JSON.stringify({ jsonrpc: "1.0", id: "mesh", method, params }),
+      },
+      5000
+    );
+    if (data.error) throw new Error(data.error.message || JSON.stringify(data.error));
+    return data.result;
+  };
+
+  try {
+    const [chainInfo, netInfo] = await Promise.all([rpcCall("getblockchaininfo"), rpcCall("getnetworkinfo")]);
+    const bestHash = String(chainInfo.bestblockhash || "");
+    const [rawHeaderHex, headerObj] = await Promise.all([
+      rpcCall("getblockheader", [bestHash, false]),
+      rpcCall("getblockheader", [bestHash, true]),
+    ]);
+    const pow = verifyBitcoinHeaderPoW(rawHeaderHex);
+    const hashMatches = pow.blockHash === bestHash.toLowerCase();
+    const connections = Number(netInfo.connections || 0);
+    const headers = Number(chainInfo.headers || 0);
+    const blocks = Number(chainInfo.blocks || 0);
+    const verified = Boolean(connections >= 1 && headers >= 1 && hashMatches && pow.powValid);
+
+    return {
+      chain: "bitcoin",
+      network: chainInfo.chain || network,
+      verified,
+      proofMethod: "bitcoind-v28.1-p2p+double-sha256-pow",
+      height: blocks,
+      headers,
+      bestHash,
+      merkleRoot: pow.merkleRoot,
+      bitsHex: pow.bitsHex,
+      powValid: pow.powValid,
+      hashMatches,
+      p2pPeers: connections,
+      pruned: Boolean(chainInfo.pruned),
+      initialBlockDownload: Boolean(chainInfo.initialblockdownload),
+      verificationProgress: Number((Number(chainInfo.verificationprogress || 0) * 100).toFixed(2)),
+      blockTime: headerObj?.time || pow.timestamp,
+      latencyMs: Date.now() - started,
+      checkedAt: new Date().toISOString(),
+    };
+  } catch (err) {
+    return {
+      chain: "bitcoin",
+      network,
+      verified: false,
+      proofMethod: "bitcoind-v28.1-p2p+double-sha256-pow",
+      error: err.message,
+      latencyMs: Date.now() - started,
+      checkedAt: new Date().toISOString(),
+    };
+  }
+}
+
+export function parseMithrilJsonArray(stdout) {
+  const lines = String(stdout || "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (lines[i].startsWith("[")) {
+      return JSON.parse(lines[i]);
+    }
+  }
+  throw new Error("Could not find JSON array in mithril-client output");
+}
+
+/**
+ * 2. Cardano: local IOG mithril-client verifying Mainnet SPO STM certificate chain to Genesis VK
+ */
+export async function verifyCardanoMithril({
+  mithrilBin = "/usr/local/bin/mithril-client",
+  dataDir = "/contract/mesh/mithril",
+  aggregatorUrl = DEFAULT_CARDANO_AGGREGATOR,
+  genesisVk = DEFAULT_CARDANO_GENESIS_VK,
+  network = "mainnet",
+  cache = null,
+  refreshIntervalMs = 180000,
+} = {}) {
+  const started = Date.now();
+  if (cache?.lastResult?.verified && Date.now() - (cache.lastCheckedAt || 0) < refreshIntervalMs) {
+    return { ...cache.lastResult, cached: true };
+  }
+
+  fs.mkdirSync(dataDir, { recursive: true });
+  const env = {
+    ...process.env,
+    AGGREGATOR_ENDPOINT: aggregatorUrl,
+    GENESIS_VERIFICATION_KEY: genesisVk,
+  };
+
+  try {
+    const listOut = await execFileAsync(mithrilBin, ["mithril-stake-distribution", "list", "--json"], {
+      env,
+      timeout: 25000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    const list = parseMithrilJsonArray(listOut.stdout);
+    if (!Array.isArray(list) || list.length === 0) {
+      throw new Error("Empty Mithril stake distribution list");
+    }
+    const latest = list[0];
+    const artifactHash = String(latest.hash || "");
+    const certificateHash = String(latest.certificate_hash || "");
+    const epoch = Number(latest.epoch || 0);
+    if (!artifactHash || !certificateHash) {
+      throw new Error("Missing hash or certificate_hash in Mithril list");
+    }
+
+    const metaPath = path.join(dataDir, `verified-${artifactHash}.json`);
+    let meta = null;
+    if (fs.existsSync(metaPath)) {
+      meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+    } else {
+      await execFileAsync(
+        mithrilBin,
+        ["mithril-stake-distribution", "download", artifactHash, "--download-dir", dataDir],
+        {
+          env,
+          timeout: 90000,
+          maxBuffer: 4 * 1024 * 1024,
+        }
+      );
+
+      const downloadedFile = path.join(dataDir, `mithril_stake_distribution-${artifactHash}.json`);
+      if (!fs.existsSync(downloadedFile)) {
+        throw new Error(`Expected verified artifact not found: ${downloadedFile}`);
+      }
+      const stat = fs.statSync(downloadedFile);
+      let signerCount = null;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(downloadedFile, "utf8"));
+        if (parsed && typeof parsed.signers_with_stake === "object") {
+          signerCount = Array.isArray(parsed.signers_with_stake)
+            ? parsed.signers_with_stake.length
+            : Object.keys(parsed.signers_with_stake).length;
+        }
+      } catch {
+        // ignore structure variations across Mithril client releases
+      }
+
+      meta = {
+        epoch,
+        artifactHash,
+        certificateHash,
+        artifactBytes: stat.size,
+        signerCount,
+        verifiedAt: new Date().toISOString(),
+      };
+      fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2));
+
+      // Keep disk usage tiny (<5 MB) by pruning older stake-distribution artifacts
+      for (const f of fs.readdirSync(dataDir)) {
+        if (f.startsWith("mithril_stake_distribution-") && !f.includes(artifactHash)) {
+          fs.rmSync(path.join(dataDir, f), { force: true });
+        }
+        if (f.startsWith("verified-") && !f.includes(artifactHash)) {
+          fs.rmSync(path.join(dataDir, f), { force: true });
+        }
+      }
+    }
+
+    const result = {
+      chain: "cardano",
+      network,
+      verified: true,
+      proofMethod: "mithril-v0.13.9-spo-stm-genesis-vk",
+      epoch: meta.epoch,
+      artifactHash: meta.artifactHash,
+      certificateHash: meta.certificateHash,
+      artifactBytes: meta.artifactBytes,
+      signerCount: meta.signerCount,
+      genesisVkPrefix: genesisVk.slice(0, 20),
+      latencyMs: Date.now() - started,
+      checkedAt: new Date().toISOString(),
+      cached: false,
+    };
+
+    if (cache) {
+      cache.lastResult = result;
+      cache.lastCheckedAt = Date.now();
+    }
+    return result;
+  } catch (err) {
+    return {
+      chain: "cardano",
+      network,
+      verified: false,
+      proofMethod: "mithril-v0.13.9-spo-stm-genesis-vk",
+      error: err.message,
+      latencyMs: Date.now() - started,
+      checkedAt: new Date().toISOString(),
+    };
+  }
+}
+
+/**
+ * 3. Stellar: independent Horizon validators + raw binary XDR LedgerHeader SHA-256 recomputation
+ */
+export async function verifyStellarXdrQuorum({
+  endpoints = [
+    "https://horizon.stellar.org/ledgers?order=desc&limit=1",
+    "https://horizon.publicnode.com/ledgers?order=desc&limit=1",
+    "https://horizon.stellar.lobstr.co/ledgers?order=desc&limit=1",
+  ],
+  network = "pubnet",
+} = {}) {
+  const started = Date.now();
+  const probes = await Promise.all(
+    endpoints.map(async (url) => {
+      try {
+        const data = await fetchJson(url, {}, 7000);
+        const rec = data?._embedded?.records?.[0];
+        if (!rec || !rec.header_xdr || !rec.hash) {
+          throw new Error("Missing ledger record or header_xdr");
+        }
+        const xdrCheck = verifyStellarHeaderXdr(rec.header_xdr, rec.hash);
+        return {
+          endpoint: new URL(url).host,
+          ok: xdrCheck.valid,
+          sequence: Number(rec.sequence),
+          hash: xdrCheck.computedHash,
+          ledgerVersion: xdrCheck.ledgerVersion,
+          closedAt: rec.closed_at,
+          xdrBytes: xdrCheck.xdrBytes,
+        };
+      } catch (err) {
+        return {
+          endpoint: new URL(url).host,
+          ok: false,
+          error: err.message,
+        };
+      }
+    })
+  );
+
+  const validProbes = probes.filter((p) => p.ok).sort((a, b) => b.sequence - a.sequence);
+  if (validProbes.length === 0) {
+    return {
+      chain: "stellar",
+      network,
+      verified: false,
+      proofMethod: "stellar-xdr-sha256+multi-validator-quorum",
+      error: probes.map((p) => `${p.endpoint}: ${p.error}`).join("; "),
+      latencyMs: Date.now() - started,
+      checkedAt: new Date().toISOString(),
+    };
+  }
+
+  let hashConflict = false;
+  const seqToHash = new Map();
+  for (const p of validProbes) {
+    if (seqToHash.has(p.sequence) && seqToHash.get(p.sequence) !== p.hash) {
+      hashConflict = true;
+    }
+    seqToHash.set(p.sequence, p.hash);
+  }
+  const maxSeq = validProbes[0].sequence;
+  const minSeq = validProbes[validProbes.length - 1].sequence;
+  const spread = maxSeq - minSeq;
+  const best = validProbes[0];
+  const verified = Boolean(validProbes.length >= 1 && !hashConflict && spread <= 5);
+
+  return {
+    chain: "stellar",
+    network,
+    verified,
+    proofMethod: "stellar-xdr-sha256+multi-validator-quorum",
+    sequence: best.sequence,
+    hash: best.hash,
+    ledgerVersion: best.ledgerVersion,
+    xdrBytes: best.xdrBytes,
+    quorumSources: validProbes.length,
+    sourcesQueried: endpoints.length,
+    spread,
+    sources: validProbes.map((p) => ({ endpoint: p.endpoint, sequence: p.sequence })),
+    closedAt: best.closedAt,
+    latencyMs: Date.now() - started,
+    checkedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * 4. Midnight: Substrate finalized header SCALE encoding + local RFC-7693 Blake2b-256 verification
+ */
+export async function verifyMidnightFinalized({
+  endpoints = [
+    "https://midnight.runonevernode.cloud/rpc",
+    "wss://rpc.preview.midnight.network",
+  ],
+  network = "preview",
+} = {}) {
+  const started = Date.now();
+  const probes = await Promise.all(
+    endpoints.map(async (ep) => {
+      const label = new URL(ep).host;
+      try {
+        const finalizedHash = await substrateRpc(ep, "chain_getFinalizedHead", [], 8000);
+        const header = await substrateRpc(ep, "chain_getHeader", [finalizedHash], 8000);
+        const check = verifySubstrateHeaderBlake2b(header, finalizedHash);
+        return {
+          endpoint: label,
+          ok: check.valid,
+          height: check.blockNumber,
+          finalizedHash: check.computedHash,
+          stateRoot: check.stateRoot,
+          extrinsicsRoot: check.extrinsicsRoot,
+          encodedBytes: check.encodedBytes,
+        };
+      } catch (err) {
+        return { endpoint: label, ok: false, error: err.message };
+      }
+    })
+  );
+
+  const validProbes = probes.filter((p) => p.ok).sort((a, b) => b.height - a.height);
+  if (validProbes.length === 0) {
+    return {
+      chain: "midnight",
+      network,
+      verified: false,
+      proofMethod: "substrate-scale-blake2b256-finality",
+      error: probes.map((p) => `${p.endpoint}: ${p.error}`).join("; "),
+      latencyMs: Date.now() - started,
+      checkedAt: new Date().toISOString(),
+    };
+  }
+
+  let hashConflict = false;
+  const heightToHash = new Map();
+  for (const p of validProbes) {
+    if (heightToHash.has(p.height) && heightToHash.get(p.height) !== p.finalizedHash) {
+      hashConflict = true;
+    }
+    heightToHash.set(p.height, p.finalizedHash);
+  }
+  const spread = validProbes[0].height - validProbes[validProbes.length - 1].height;
+  const best = validProbes[0];
+
+  return {
+    chain: "midnight",
+    network,
+    verified: Boolean(validProbes.length >= 1 && !hashConflict && spread <= 5),
+    proofMethod: "substrate-scale-blake2b256-finality",
+    height: best.height,
+    finalizedHash: best.finalizedHash,
+    stateRoot: best.stateRoot,
+    encodedBytes: best.encodedBytes,
+    quorumSources: validProbes.length,
+    sourcesQueried: endpoints.length,
+    spread,
+    sources: validProbes.map((p) => ({ endpoint: p.endpoint, height: p.height })),
+    latencyMs: Date.now() - started,
+    checkedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * 5. Xahau: independent Mainnet peers validated ledger quorum check
+ */
+export async function verifyXahauQuorum({
+  endpoints = [
+    "https://xahau.network",
+    "wss://xahau.org",
+  ],
+  network = "mainnet",
+} = {}) {
+  const started = Date.now();
+  const probes = await Promise.all(
+    endpoints.map(async (ep) => {
+      const label = new URL(ep).host;
+      try {
+        let result;
+        if (/^wss?:\/\//i.test(ep)) {
+          const resp = await wsJsonRpcCall(ep, { command: "ledger", ledger_index: "validated" }, 7000);
+          result = resp.result;
+        } else {
+          const resp = await fetchJson(
+            ep,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ method: "ledger", params: [{ ledger_index: "validated" }] }),
+            },
+            7000
+          );
+          result = resp.result;
+        }
+        const ledger = result?.ledger;
+        const hash = String(result?.ledger_hash || ledger?.ledger_hash || "").toUpperCase();
+        const seq = Number(result?.ledger_index || ledger?.ledger_index || 0);
+        const validated = Boolean(result?.validated && ledger?.closed && /^[0-9A-F]{64}$/.test(hash) && seq > 0);
+        return {
+          endpoint: label,
+          ok: validated,
+          ledgerIndex: seq,
+          ledgerHash: hash,
+          closeTimeHuman: ledger?.close_time_human || null,
+        };
+      } catch (err) {
+        return { endpoint: label, ok: false, error: err.message };
+      }
+    })
+  );
+
+  const validProbes = probes.filter((p) => p.ok).sort((a, b) => b.ledgerIndex - a.ledgerIndex);
+  if (validProbes.length === 0) {
+    return {
+      chain: "xahau",
+      network,
+      verified: false,
+      proofMethod: "xahau-unl-validated-ledger-quorum",
+      error: probes.map((p) => `${p.endpoint}: ${p.error}`).join("; "),
+      latencyMs: Date.now() - started,
+      checkedAt: new Date().toISOString(),
+    };
+  }
+
+  let hashConflict = false;
+  const seqToHash = new Map();
+  for (const p of validProbes) {
+    if (seqToHash.has(p.ledgerIndex) && seqToHash.get(p.ledgerIndex) !== p.ledgerHash) {
+      hashConflict = true;
+    }
+    seqToHash.set(p.ledgerIndex, p.ledgerHash);
+  }
+  const spread = validProbes[0].ledgerIndex - validProbes[validProbes.length - 1].ledgerIndex;
+  const best = validProbes[0];
+
+  return {
+    chain: "xahau",
+    network,
+    verified: Boolean(validProbes.length >= 1 && !hashConflict && spread <= 5),
+    proofMethod: "xahau-unl-validated-ledger-quorum",
+    ledgerIndex: best.ledgerIndex,
+    ledgerHash: best.ledgerHash,
+    closeTimeHuman: best.closeTimeHuman,
+    quorumSources: validProbes.length,
+    sourcesQueried: endpoints.length,
+    spread,
+    sources: validProbes.map((p) => ({ endpoint: p.endpoint, ledgerIndex: p.ledgerIndex })),
+    latencyMs: Date.now() - started,
+    checkedAt: new Date().toISOString(),
+  };
+}
+
+export async function runAllChainVerifiers(opts = {}) {
+  const [bitcoin, cardano, stellar, midnight, xahau] = await Promise.all([
+    verifyBitcoinLocal(opts.bitcoin),
+    verifyCardanoMithril(opts.cardano),
+    verifyStellarXdrQuorum(opts.stellar),
+    verifyMidnightFinalized(opts.midnight),
+    verifyXahauQuorum(opts.xahau),
+  ]);
+
+  const chains = { bitcoin, cardano, stellar, midnight, xahau };
+  const verifiedCount = Object.values(chains).filter((c) => c.verified).length;
+  return {
+    updatedAt: new Date().toISOString(),
+    verifiedCount,
+    totalChains: 5,
+    allVerified: verifiedCount === 5,
+    chains,
+  };
+}

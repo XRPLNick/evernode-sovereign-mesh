@@ -1,0 +1,9 @@
+{
+  "name": "evernode-sovereign-mesh-container",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "hotpocket-js-client": "^0.5.7"
+  }
+}
