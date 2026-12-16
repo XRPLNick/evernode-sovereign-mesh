@@ -67,6 +67,7 @@ const BUILTIN_SPECS = [
     compact(c) {
       return {
         verified: Boolean(c?.verified),
+        localDaemon: c?.localDaemon !== undefined ? Boolean(c.localDaemon) : true,
         network: String(c?.network || "signet"),
         daemonSubversion: c?.daemonSubversion ? String(c.daemonSubversion) : undefined,
         height: Number(c?.height || 0),
@@ -74,6 +75,8 @@ const BUILTIN_SPECS = [
         bestHash: String(c?.bestHash || ""),
         p2pPeers: Number(c?.p2pPeers || 0),
         powValid: Boolean(c?.powValid),
+        pruned: c?.pruned !== undefined ? Boolean(c.pruned) : undefined,
+        assumeUtxoActive: c?.assumeUtxoActive !== undefined ? Boolean(c.assumeUtxoActive) : undefined,
         fullySynced: c?.fullySynced !== undefined ? Boolean(c.fullySynced) : undefined,
         assumeValidDisabled: c?.assumeValidDisabled !== undefined ? Boolean(c.assumeValidDisabled) : undefined,
         blockSyncPct: c?.blockSyncPct !== undefined ? Number(c.blockSyncPct) : undefined,
@@ -99,11 +102,16 @@ const BUILTIN_SPECS = [
         quorumVerified: ok,
         verifyingNodes: reports.length,
         requiredNodes: required,
+        localDaemonNodes: reports.filter((r) => r.data.localDaemon !== false).length,
+        fullySyncedNodes: reports.filter((r) => Boolean(r.data.fullySynced)).length,
         network: sorted[0].data.network || "signet",
         daemonSubversion: sorted[0].data.daemonSubversion || undefined,
         height: Number(sorted[0].data.height || 0),
         headers: Number(sorted[0].data.headers || 0),
         bestHash: String(sorted[0].data.bestHash || ""),
+        pruned: sorted[0].data.pruned,
+        assumeUtxoActive: sorted[0].data.assumeUtxoActive,
+        fullySynced: reports.filter((r) => Boolean(r.data.fullySynced)).length >= required,
         spreadHeaders: spread,
         proofMethod: sorted[0].data.proofMethod || "bitcoind-v32.1-p2p+double-sha256-pow",
         signers: reports.map((r) => r.nodePubkey).sort(),
@@ -192,6 +200,10 @@ const BUILTIN_SPECS = [
         certificateHash: String(c?.certificateHash || ""),
         signerCount: c?.signerCount ?? null,
         localDaemon: Boolean(c?.localDaemon),
+        relayBlock: Number(c?.relayBlock || 0),
+        relaySlot: Number(c?.relaySlot || 0),
+        relayHash: String(c?.relayHash || ""),
+        relaySyncProgress: c?.relaySyncProgress != null ? String(c.relaySyncProgress) : null,
         proofMethod: String(c?.proofMethod || "mithril-v0.13.9-spo-stm-genesis-vk"),
       };
     },
@@ -202,6 +214,35 @@ const BUILTIN_SPECS = [
           verifyingNodes: reports.length,
           requiredNodes: required,
           signers: reports.map((r) => r.nodePubkey).sort(),
+        };
+      }
+      const relayReports = reports.filter((r) => Boolean(r.data.localDaemon) && Number(r.data.relayBlock || 0) > 0);
+      if (relayReports.length >= required) {
+        const sorted = relayReports
+          .slice()
+          .sort(
+            (a, b) => Number(b.data.relayBlock || 0) - Number(a.data.relayBlock || 0) || a.nodePubkey.localeCompare(b.nodePubkey)
+          );
+        const spread = minQuorumWindowSpread(sorted, "relayBlock", required);
+        const conflict = hasHeightHashConflict(sorted, "relayBlock", "relayHash");
+        const ok = spread <= 25 && !conflict;
+        return {
+          quorumVerified: ok,
+          verifyingNodes: relayReports.length,
+          requiredNodes: required,
+          localDaemonNodes: relayReports.length,
+          localDaemon: true,
+          network: sorted[0].data.network || "preview",
+          epoch: Number(sorted[0].data.epoch || 0),
+          relayBlock: Number(sorted[0].data.relayBlock || 0),
+          relaySlot: Number(sorted[0].data.relaySlot || 0),
+          relayHash: String(sorted[0].data.relayHash || ""),
+          relaySyncProgress: sorted[0].data.relaySyncProgress || null,
+          certificateHash: String(sorted[0].data.certificateHash || ""),
+          artifactHash: String(sorted[0].data.artifactHash || ""),
+          spreadBlocks: spread,
+          proofMethod: sorted[0].data.proofMethod || "cardano-node-v11.1.3-ouroboros-p2p-relay+mithril-spo-stm",
+          signers: sorted.map((r) => r.nodePubkey).sort(),
         };
       }
       const buckets = new Map();
@@ -223,6 +264,8 @@ const BUILTIN_SPECS = [
         quorumVerified: ok,
         verifyingNodes: winner ? winner.length : 0,
         requiredNodes: required,
+        localDaemonNodes: reports.filter((r) => Boolean(r.data.localDaemon)).length,
+        localDaemon: false,
         network: winner?.[0]?.data.network || "mainnet",
         epoch: Number(winner?.[0]?.data.epoch || 0),
         certificateHash: String(winner?.[0]?.data.certificateHash || ""),
@@ -266,10 +309,13 @@ const BUILTIN_SPECS = [
         .sort((a, b) => Number(b.data.sequence || 0) - Number(a.data.sequence || 0) || a.nodePubkey.localeCompare(b.nodePubkey));
       const spread = minQuorumWindowSpread(sorted, "sequence", required);
       const conflict = hasHeightHashConflict(sorted, "sequence", "hash");
+      const localDaemonNodes = reports.filter((r) => Boolean(r.data.localDaemon)).length;
       return {
         quorumVerified: spread <= 10 && !conflict,
         verifyingNodes: reports.length,
         requiredNodes: required,
+        localDaemonNodes,
+        localDaemon: localDaemonNodes >= required,
         network: sorted[0].data.network || "pubnet",
         sequence: Number(sorted[0].data.sequence || 0),
         hash: String(sorted[0].data.hash || ""),
@@ -297,6 +343,9 @@ const BUILTIN_SPECS = [
         stateRoot: String(c?.stateRoot || ""),
         quorumSources: Number(c?.quorumSources || 0),
         localDaemon: Boolean(c?.localDaemon),
+        localIndexer: Boolean(c?.localIndexer),
+        indexedHeight: Number(c?.indexedHeight || 0),
+        indexedHash: c?.indexedHash ? String(c.indexedHash) : undefined,
         proofMethod: String(c?.proofMethod || "substrate-scale-blake2b256-finality"),
       };
     },
@@ -314,14 +363,21 @@ const BUILTIN_SPECS = [
         .sort((a, b) => Number(b.data.height || 0) - Number(a.data.height || 0) || a.nodePubkey.localeCompare(b.nodePubkey));
       const spread = minQuorumWindowSpread(sorted, "height", required);
       const conflict = hasHeightHashConflict(sorted, "height", "finalizedHash");
+      const localDaemonNodes = reports.filter((r) => Boolean(r.data.localDaemon)).length;
+      const localIndexerNodes = reports.filter((r) => Boolean(r.data.localIndexer)).length;
       return {
         quorumVerified: spread <= 10 && !conflict,
         verifyingNodes: reports.length,
         requiredNodes: required,
+        localDaemonNodes,
+        localIndexerNodes,
+        localDaemon: localDaemonNodes >= required,
+        localIndexer: localIndexerNodes >= required,
         network: sorted[0].data.network || "preview",
         height: Number(sorted[0].data.height || 0),
         finalizedHash: String(sorted[0].data.finalizedHash || ""),
         stateRoot: String(sorted[0].data.stateRoot || ""),
+        indexedHeight: Number(sorted[0].data.indexedHeight || 0),
         spreadBlocks: spread,
         proofMethod: sorted[0].data.proofMethod || "substrate-scale-blake2b256-finality",
         signers: reports.map((r) => r.nodePubkey).sort(),
@@ -361,10 +417,13 @@ const BUILTIN_SPECS = [
         .sort((a, b) => Number(b.data.ledgerIndex || 0) - Number(a.data.ledgerIndex || 0) || a.nodePubkey.localeCompare(b.nodePubkey));
       const spread = minQuorumWindowSpread(sorted, "ledgerIndex", required);
       const conflict = hasHeightHashConflict(sorted, "ledgerIndex", "ledgerHash");
+      const localDaemonNodes = reports.filter((r) => Boolean(r.data.localDaemon)).length;
       return {
         quorumVerified: spread <= 10 && !conflict,
         verifyingNodes: reports.length,
         requiredNodes: required,
+        localDaemonNodes,
+        localDaemon: localDaemonNodes >= required,
         network: sorted[0].data.network || "mainnet",
         ledgerIndex: Number(sorted[0].data.ledgerIndex || 0),
         ledgerHash: String(sorted[0].data.ledgerHash || ""),

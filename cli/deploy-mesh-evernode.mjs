@@ -232,7 +232,10 @@ export function buildNativeNodeBundleZip({
     ownerPubkey: ownerPublicKey,
     bitcoinNetwork: meshConfig.deployment.bitcoinNetwork || "signet",
     bitcoinRequireFullSync: meshConfig.chainOptions?.bitcoin?.requireFullSync !== false,
-    bitcoinAssumeValid: Boolean(meshConfig.chainOptions?.bitcoin?.assumeValid),
+    bitcoinAssumeValid:
+      typeof meshConfig.chainOptions?.bitcoin?.assumeValid === "boolean"
+        ? meshConfig.chainOptions.bitcoin.assumeValid
+        : (meshConfig.deployment.bitcoinNetwork || "signet") === "mainnet",
     meshConfig,
     appBundleSource: appBundleSource || "",
     clusterMeta: {
@@ -332,7 +335,10 @@ export function buildNativeClusterBundleZip({
     unl,
     bitcoinNetwork: meshConfig.deployment.bitcoinNetwork || "signet",
     bitcoinRequireFullSync: meshConfig.chainOptions?.bitcoin?.requireFullSync !== false,
-    bitcoinAssumeValid: Boolean(meshConfig.chainOptions?.bitcoin?.assumeValid),
+    bitcoinAssumeValid:
+      typeof meshConfig.chainOptions?.bitcoin?.assumeValid === "boolean"
+        ? meshConfig.chainOptions.bitcoin.assumeValid
+        : (meshConfig.deployment.bitcoinNetwork || "signet") === "mainnet",
     meshConfig,
     appBundleSource: appBundleSource || "",
     binsUrl,
@@ -797,7 +803,7 @@ async function uploadAndWaitBundleCluster({
     console.log(
       `\n[Phase A] Waiting for all ${nodes.length} Evernode hosts to hpfs-sync /state and boot Sovereign Mesh supervisors...`
     );
-    const phaseADeadline = Date.now() + 180000;
+    const phaseADeadline = Date.now() + 420000;
     let allSupervisorsUp = false;
     while (Date.now() < phaseADeadline) {
       const checks = await Promise.all(
@@ -842,7 +848,7 @@ async function uploadAndWaitBundleCluster({
       await new Promise((r) => setTimeout(r, 5000));
     }
     if (!allSupervisorsUp) {
-      throw new Error(`Not all ${nodes.length} hosts booted Sovereign Mesh supervisors in Phase A within 180s.`);
+      throw new Error(`Not all ${nodes.length} hosts booted Sovereign Mesh supervisors in Phase A within 420s.`);
     }
   }
 

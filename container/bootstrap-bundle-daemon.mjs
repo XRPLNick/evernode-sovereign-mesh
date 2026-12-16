@@ -1,29 +1,56 @@
 #!/usr/bin/env node
 /**
- * Detached Bootstrapper for Sovereign Mesh Zero-Docker-Hub Native Bundle Mode.
+ * Detached Bootstrapper for Sovereign Mesh Zero-Docker-Hub Native Bundle Mode (v3.2.0).
  *
  * Launched by `install.sh` inside Evernode's official pre-installed base image
  * (`evernode/sashimono:hp.latest-ubt.20.04-njs.20`), where PID 1 is already `hpcore`.
  *
  * Responsibilities:
  *   1. Reads `/contract/sovereign-mesh/node-env.json` written by `install.sh`.
- *   2. Downloads & SHA-256-verifies the portable Linux amd64 verifier binary bundle
- *      (`bitcoind` v32.1, `bitcoin-cli` v32.1, `mithril-client`, and portable baseline x86-64 `helios` v0.12.2)
+ *   2. Stream-downloads & SHA-256-verifies the portable Linux amd64 verifier binary bundle
+ *      (`bitcoind` v32.1, `bitcoin-cli` v32.1, `mithril-client`, portable baseline x86-64 `helios` v0.12.2,
+ *      and zero-curl `mesh-http-get`) plus any enabled Phase 1 local L1 daemon packs
+ *      (`stellar-core`, `xahaud`, `midnight-node` + `indexer-standalone`, `cardano-node` + `cardano-cli`)
  *      into `/contract/sovereign-mesh/bin/`.
  *   3. Seeds `/contract/mesh/{mesh.json, custom-app.cjs, cluster-ready.json}`.
  *   4. Launches and supervises `container/supervisor.mjs` with `MESH_EXTERNAL_HPCORE=true`.
  */
 
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { pathToFileURL } from "node:url";
+import { downloadStreamToFile } from "./mesh-http-get.mjs";
 
-export const DEFAULT_PORTABLE_BINS_URL =
-  "https://github.com/XRPLNick/evernode-sovereign-mesh/releases/download/v3.1.0/sovereign-mesh-linux-amd64-bins-v3.1.0.tar.gz";
-export const DEFAULT_PORTABLE_BINS_SHA256 =
-  "28725c07ca2c4f329517d406f8fdde60423f00f34446460fceffa3d780bbd37c";
+export const RELEASE_TAG = "v3.2.0";
+export const RELEASE_BASE_URL = `https://github.com/XRPLNick/evernode-sovereign-mesh/releases/download/${RELEASE_TAG}`;
+
+// Pinned SHA-256 hashes are populated from sovereign-mesh-bins-manifest-v3.2.0.json upon release publish
+export const DEFAULT_PORTABLE_BINS_URL = `${RELEASE_BASE_URL}/sovereign-mesh-linux-amd64-bins-${RELEASE_TAG}.tar.gz`;
+export const DEFAULT_PORTABLE_BINS_SHA256 = "";
+
+export const PHASE1_DAEMON_PACKS = {
+  stellar: {
+    sentinel: "stellar-core",
+    url: `${RELEASE_BASE_URL}/sovereign-mesh-phase1-stellar-core-linux-amd64-${RELEASE_TAG}.tar.gz`,
+    sha256: "",
+  },
+  xahau: {
+    sentinel: "xahaud",
+    url: `${RELEASE_BASE_URL}/sovereign-mesh-phase1-xahaud-linux-amd64-${RELEASE_TAG}.tar.gz`,
+    sha256: "",
+  },
+  midnight: {
+    sentinel: "indexer-standalone",
+    url: `${RELEASE_BASE_URL}/sovereign-mesh-phase1-midnight-linux-amd64-${RELEASE_TAG}.tar.gz`,
+    sha256: "",
+  },
+  cardano: {
+    sentinel: "cardano-node",
+    url: `${RELEASE_BASE_URL}/sovereign-mesh-phase1-cardano-node-linux-amd64-${RELEASE_TAG}.tar.gz`,
+    sha256: "",
+  },
+};
 
 const CONTRACT_DIR = process.argv[2] || process.env.CONTRACT_DIR || "/contract";
 const RUNTIME_DIR = path.join(CONTRACT_DIR, "sovereign-mesh");
@@ -44,39 +71,62 @@ function writeAtomic(filePath, content, mode = 0o664) {
   fs.renameSync(tmp, filePath);
 }
 
-async function downloadFileWithSha256(url, destPath, expectedSha256) {
+async function downloadFileWithSha256(url, destPath, expectedSha256, label = "archive") {
   const maxAttempts = 4;
   let lastErr = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      log("info", `Downloading portable verifier binaries (attempt ${attempt}/${maxAttempts}): ${url}`);
-      const res = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(180000) });
-      if (!res.ok) throw new Error(`HTTP ${res.status} downloading ${url}`);
-      const buf = Buffer.from(await res.arrayBuffer());
-      const actualSha = crypto.createHash("sha256").update(buf).digest("hex");
-      if (expectedSha256 && actualSha !== expectedSha256.toLowerCase()) {
-        throw new Error(`SHA-256 mismatch: expected ${expectedSha256}, got ${actualSha}`);
-      }
-      fs.writeFileSync(destPath, buf, { mode: 0o644 });
-      log("info", `Verified binary bundle (${(buf.length / 1048576).toFixed(1)} MB, sha256=${actualSha.slice(0, 16)}...)`);
-      return;
+      log("info", `Downloading ${label} (attempt ${attempt}/${maxAttempts}): ${url}`);
+      const res = await downloadStreamToFile({
+        url,
+        destPath,
+        expectedSha256,
+        timeoutMs: 300000,
+      });
+      log("info", `Verified ${label} (${(res.bytes / 1048576).toFixed(1)} MB, sha256=${res.sha256.slice(0, 16)}...)`);
+      return res;
     } catch (err) {
       lastErr = err;
-      log("warn", `Download attempt ${attempt} failed: ${err.message}`);
+      log("warn", `${label} download attempt ${attempt} failed: ${err.message}`);
       await new Promise((r) => setTimeout(r, 3000 * attempt));
     }
   }
-  throw lastErr || new Error("Failed downloading portable binaries");
+  throw lastErr || new Error(`Failed downloading ${label}`);
+}
+
+export function selectRequiredPhase1Packs(meshConfig) {
+  const chains = Array.isArray(meshConfig?.chains) ? meshConfig.chains : [];
+  const co = meshConfig?.chainOptions || {};
+  const needed = [];
+  if (chains.includes("stellar") && co?.stellar?.localDaemon === true) {
+    needed.push("stellar");
+  }
+  if (chains.includes("xahau") && co?.xahau?.localDaemon === true) {
+    needed.push("xahau");
+  }
+  if (chains.includes("midnight") && (co?.midnight?.localDaemon === true || co?.midnight?.localIndexer === true)) {
+    needed.push("midnight");
+  }
+  if (chains.includes("cardano") && (co?.cardano?.mode === "relay" || co?.cardano?.localDaemon === true)) {
+    needed.push("cardano");
+  }
+  return needed;
+}
+
+async function ensureArchiveExtracted({ label, url, sha256, sentinels, archiveName }) {
+  const allPresent = sentinels.every((b) => fs.existsSync(path.join(BINS_DIR, b)));
+  if (allPresent) {
+    log("info", `${label} binaries already present in ${BINS_DIR}`);
+    return;
+  }
+  const archivePath = path.join(RUNTIME_DIR, archiveName);
+  await downloadFileWithSha256(url, archivePath, sha256, label);
+  execFileSync("tar", ["-xzf", archivePath, "-C", BINS_DIR], { stdio: "inherit" });
+  fs.rmSync(archivePath, { force: true });
+  log("info", `Extracted ${label} binaries into ${BINS_DIR}`);
 }
 
 async function ensurePortableBinaries(nodeEnv) {
-  const required = ["bitcoind", "bitcoin-cli", "helios", "mithril-client"];
-  const allPresent = required.every((b) => fs.existsSync(path.join(BINS_DIR, b)));
-  if (allPresent) {
-    log("info", `All portable binaries already present in ${BINS_DIR}`);
-    return;
-  }
-
   fs.mkdirSync(BINS_DIR, { recursive: true });
   const binsUrl = String(nodeEnv.binsUrl || process.env.SOVEREIGN_MESH_BINS_URL || DEFAULT_PORTABLE_BINS_URL).trim();
   const binsSha256 = String(
@@ -85,15 +135,59 @@ async function ensurePortableBinaries(nodeEnv) {
     .trim()
     .toLowerCase();
 
-  const archivePath = path.join(RUNTIME_DIR, "portable-bins.tar.gz");
-  await downloadFileWithSha256(binsUrl, archivePath, binsSha256);
-  execFileSync("tar", ["-xzf", archivePath, "-C", BINS_DIR], { stdio: "inherit" });
-  fs.rmSync(archivePath, { force: true });
-  for (const bin of ["bitcoind", "bitcoin-cli", "helios", "helios.elf", "mithril-client"]) {
+  const tasks = [
+    ensureArchiveExtracted({
+      label: "core",
+      url: binsUrl,
+      sha256: binsSha256,
+      sentinels: ["bitcoind", "bitcoin-cli", "helios", "mithril-client", "mesh-http-get"],
+      archiveName: "portable-bins-core.tar.gz",
+    }),
+  ];
+
+  const requiredPacks = selectRequiredPhase1Packs(nodeEnv.meshConfig);
+  const packOverrides = nodeEnv.phase1Packs || {};
+  for (const key of requiredPacks) {
+    const def = PHASE1_DAEMON_PACKS[key];
+    if (!def) continue;
+    const ov = packOverrides[key] || {};
+    tasks.push(
+      ensureArchiveExtracted({
+        label: `phase1-${key}`,
+        url: String(ov.url || def.url).trim(),
+        sha256: String(ov.sha256 || def.sha256 || "").trim().toLowerCase(),
+        sentinels: [def.sentinel],
+        archiveName: `portable-bins-phase1-${key}.tar.gz`,
+      })
+    );
+  }
+
+  await Promise.all(tasks);
+
+  const executables = [
+    "bitcoind",
+    "bitcoin-cli",
+    "helios",
+    "helios.elf",
+    "mithril-client",
+    "mesh-http-get",
+    "stellar-core",
+    "stellar-core.elf",
+    "xahaud",
+    "xahaud.elf",
+    "midnight-node",
+    "midnight-node.elf",
+    "indexer-standalone",
+    "indexer-standalone.elf",
+    "cardano-node",
+    "cardano-node.elf",
+    "cardano-cli",
+    "cardano-cli.elf",
+  ];
+  for (const bin of executables) {
     const p = path.join(BINS_DIR, bin);
     if (fs.existsSync(p)) fs.chmodSync(p, 0o755);
   }
-  log("info", `Extracted portable verifier binaries to ${BINS_DIR}`);
 }
 
 function seedMeshStateFiles(nodeEnv) {
@@ -113,6 +207,9 @@ function seedMeshStateFiles(nodeEnv) {
 
 function superviseForever(nodeEnv) {
   const supervisorScript = path.join(RUNTIME_DIR, "container", "supervisor.mjs");
+  const btcNet = String(nodeEnv.bitcoinNetwork || "signet");
+  const btcAssumeValid =
+    typeof nodeEnv.bitcoinAssumeValid === "boolean" ? nodeEnv.bitcoinAssumeValid : btcNet === "mainnet";
   const childEnv = {
     ...process.env,
     HOME: MESH_DIR,
@@ -122,9 +219,9 @@ function superviseForever(nodeEnv) {
     GP_TCP_PORT_1: String(nodeEnv.gpTcpPort1 || process.env.GP_TCP_PORT_1 || 8088),
     MESH_NODE_LABEL: String(nodeEnv.nodeLabel || "sovereign-mesh-node"),
     OWNER_PUBKEY: String(nodeEnv.ownerPubkey || "").toLowerCase(),
-    BITCOIN_NETWORK: String(nodeEnv.bitcoinNetwork || "signet"),
+    BITCOIN_NETWORK: btcNet,
     BITCOIN_REQUIRE_FULL_SYNC: String(nodeEnv.bitcoinRequireFullSync !== false),
-    BITCOIN_ASSUME_VALID: String(Boolean(nodeEnv.bitcoinAssumeValid)),
+    BITCOIN_ASSUME_VALID: String(btcAssumeValid),
   };
 
   let restarts = 0;

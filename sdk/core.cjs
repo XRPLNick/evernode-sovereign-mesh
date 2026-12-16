@@ -177,9 +177,16 @@ function computeRecommendedHostResources(config) {
       mode = "helios-bls12-381-light";
     } else if (chain === "cardano") {
       if (co.mode === "relay") {
-        ramMb = 18432;
-        diskMb = 220000;
-        mode = "cardano-node-full-relay";
+        const cardanoNet = String(co.network || "mainnet").trim().toLowerCase();
+        if (cardanoNet === "mainnet") {
+          ramMb = 18432;
+          diskMb = 220000;
+          mode = "cardano-node-full-relay";
+        } else {
+          ramMb = 2560;
+          diskMb = 20000;
+          mode = `cardano-node-${cardanoNet}-relay`;
+        }
       } else {
         ramMb = 256;
         diskMb = 500;
@@ -195,9 +202,13 @@ function computeRecommendedHostResources(config) {
       }
     } else if (chain === "midnight") {
       if (co.localDaemon === true) {
-        ramMb = co.localIndexer ? 2560 : 1024;
-        diskMb = co.localIndexer ? 12000 : 4000;
+        ramMb = co.localIndexer ? 1536 : 1024;
+        diskMb = co.localIndexer ? 6000 : 4000;
         mode = co.localIndexer ? "midnight-node+indexer" : "midnight-node-pruned";
+      } else if (co.localIndexer === true) {
+        ramMb = 512;
+        diskMb = 2500;
+        mode = "midnight-local-sqlite-indexer";
       } else {
         mode = "scale-blake2b256-finality";
       }
@@ -390,13 +401,20 @@ function validateMeshConfig(rawConfig, { customChainIds = [] } = {}) {
     );
   }
   if (config.chainOptions?.cardano?.mode === "relay") {
-    if (
-      config.deployment.mode === "public" ||
-      config.deployment.minRamMb < 16384 ||
-      config.deployment.minDiskMb < 200000
-    ) {
+    const cardanoNet = String(config.chainOptions?.cardano?.network || "mainnet").trim().toLowerCase();
+    if (cardanoNet === "mainnet") {
+      if (
+        config.deployment.mode === "public" ||
+        config.deployment.minRamMb < 16384 ||
+        config.deployment.minDiskMb < 200000
+      ) {
+        errors.push(
+          `Cardano full relay mode on mainnet requires deployment.mode="pinned" with minRamMb >= 16384 and minDiskMb >= 200000 (~200 GB immutable+ledger DB); use network="preview"/"preprod" or default Mithril mode on public hosts`
+        );
+      }
+    } else if (config.deployment.minRamMb < 3072 || config.deployment.minDiskMb < 28000) {
       errors.push(
-        `Cardano full relay mode requires deployment.mode="pinned" with minRamMb >= 16384 and minDiskMb >= 200000 (~200 GB immutable+ledger DB); use default Mithril mode on public hosts`
+        `Cardano ${cardanoNet} relay mode requires minRamMb >= 3072 and minDiskMb >= 28000 (~16-21 GB Mithril cardano-db; got ${config.deployment.minRamMb} MB RAM / ${config.deployment.minDiskMb} MB Disk)`
       );
     }
   }

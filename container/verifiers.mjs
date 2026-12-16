@@ -36,6 +36,7 @@ import {
   verifyZcashEquihashHeader,
 } from "./crypto-primitives.mjs";
 import { verifyP2pHeaderChain } from "./p2p-spv.mjs";
+import { getCardanoNetworkConfig } from "./daemons.mjs";
 
 export {
   DEFAULT_BEACON_RPCS,
@@ -209,7 +210,11 @@ export async function verifyBitcoinLocal({
     : "bitcoind-v32.1-p2p+double-sha256-pow";
 
   try {
-    const [chainInfo, netInfo] = await Promise.all([rpcCall("getblockchaininfo"), rpcCall("getnetworkinfo")]);
+    const [chainInfo, netInfo, chainStates] = await Promise.all([
+      rpcCall("getblockchaininfo"),
+      rpcCall("getnetworkinfo"),
+      rpcCall("getchainstates").catch(() => null),
+    ]);
     const bestHash = String(chainInfo.bestblockhash || "");
     const [rawHeaderHex, headerObj] = await Promise.all([
       rpcCall("getblockheader", [bestHash, false]),
@@ -224,6 +229,13 @@ export async function verifyBitcoinLocal({
     const blockSyncPct = headers > 0 ? Number(((blocks / headers) * 100).toFixed(2)) : 0;
     const txVerificationProgressPct = Number((Number(chainInfo.verificationprogress || 0) * 100).toFixed(2));
     const fullySynced = Boolean(!initialBlockDownload && headers > 0 && blocks >= headers);
+    const csList = Array.isArray(chainStates?.chainstates) ? chainStates.chainstates : [];
+    const snapshotState = csList.find((s) => s?.snapshot_blockhash) || null;
+    const bgState = snapshotState ? csList.find((s) => !s?.snapshot_blockhash) || null : null;
+    const assumeUtxoActive = Boolean(snapshotState);
+    const backgroundValidationPct = bgState
+      ? Number((Number(bgState.verificationprogress || 0) * 100).toFixed(2))
+      : null;
     const verified = Boolean(
       connections >= 1 &&
         headers >= 1 &&
@@ -236,7 +248,10 @@ export async function verifyBitcoinLocal({
       chain: "bitcoin",
       network: chainInfo.chain || network,
       verified,
-      proofMethod,
+      localDaemon: true,
+      proofMethod: assumeUtxoActive
+        ? "bitcoind-v32.1-p2p+assumeutxo+double-sha256-pow"
+        : proofMethod,
       daemonSubversion: String(netInfo.subversion || ""),
       protocolVersion: Number(netInfo.protocolversion || 0),
       height: blocks,
@@ -248,6 +263,9 @@ export async function verifyBitcoinLocal({
       hashMatches,
       p2pPeers: connections,
       pruned: Boolean(chainInfo.pruned),
+      assumeUtxoActive,
+      chainstatesCount: csList.length || 1,
+      backgroundValidationPct,
       initialBlockDownload,
       fullySynced,
       requireFullSync: Boolean(requireFullSync),
@@ -537,147 +555,252 @@ function probeTcpPort(host, port, timeoutMs = 2500) {
   });
 }
 
+async function queryCardanoRelayTip({ cardanoCliBin, socketPath, network = "preview" }) {
+  const netCfg = getCardanoNetworkConfig(network);
+  const attempts = [
+    ["latest", "query", "tip", "--socket-path", socketPath, ...netCfg.cliNetworkArgs],
+    ["query", "tip", "--socket-path", socketPath, ...netCfg.cliNetworkArgs],
+  ];
+  let lastErr = null;
+  for (const args of attempts) {
+    try {
+      const { stdout } = await execFileAsync(cardanoCliBin, args, {
+        timeout: 10000,
+        maxBuffer: 1024 * 1024,
+      });
+      const tip = JSON.parse(String(stdout || "").trim());
+      if (tip && typeof tip === "object" && Number(tip.block || 0) > 0) {
+        return tip;
+      }
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error("cardano-cli query tip returned no tip");
+}
+
 /**
- * 2. Cardano: local IOG mithril-client verifying Mainnet SPO STM certificate chain to Genesis VK
- *    + direct Ouroboros P2P relay liveness check (and local cardano-node socket support on pinned high-RAM hosts).
+ * 2. Cardano: local `cardano-node 11.1.3` full Ouroboros P2P relay (when `mode === "relay"` / socket present)
+ *    + local IOG `mithril-client` verifying SPO STM certificate chain back to hardcoded Genesis VK.
  */
 export async function verifyCardanoMithril({
   mithrilBin = "/usr/local/bin/mithril-client",
+  cardanoCliBin = "",
   dataDir = "/contract/mesh/mithril",
-  aggregatorUrl = DEFAULT_CARDANO_AGGREGATOR,
-  genesisVk = DEFAULT_CARDANO_GENESIS_VK,
+  aggregatorUrl = "",
+  genesisVk = "",
   network = "mainnet",
+  mode = "mithril",
   cache = null,
   refreshIntervalMs = 180000,
   localRelaySocketPath = "",
+  requireLocalRelay = false,
+  requireFullSync = true,
 } = {}) {
   const started = Date.now();
-  if (cache?.lastResult?.verified && Date.now() - (cache.lastCheckedAt || 0) < refreshIntervalMs) {
+  const netCfg = getCardanoNetworkConfig(network);
+  const effectiveAgg = aggregatorUrl || netCfg.aggregatorUrl;
+  const effectiveVk = genesisVk || netCfg.genesisVk;
+  const wantRelay = mode === "relay" || Boolean(requireLocalRelay);
+  const localRelayDetected = Boolean(localRelaySocketPath && fs.existsSync(localRelaySocketPath));
+
+  // Query live local cardano-node tip when socket is live (always fresh, not cached for 180s)
+  let relayTip = null;
+  let relayError = null;
+  if (localRelayDetected && cardanoCliBin && fs.existsSync(cardanoCliBin)) {
+    try {
+      const tip = await queryCardanoRelayTip({
+        cardanoCliBin,
+        socketPath: localRelaySocketPath,
+        network: netCfg.network,
+      });
+      const syncPct = Number(tip.syncProgress || 0);
+      const tipHash = String(tip.hash || "").toLowerCase();
+      const tipSynced = Boolean(
+        Number(tip.block || 0) > 0 &&
+          Number(tip.slot || 0) > 0 &&
+          /^[0-9a-f]{64}$/.test(tipHash) &&
+          syncPct >= (requireFullSync ? 99.9 : 1)
+      );
+      relayTip = {
+        block: Number(tip.block || 0),
+        slot: Number(tip.slot || 0),
+        epoch: Number(tip.epoch || 0),
+        era: String(tip.era || ""),
+        hash: tipHash,
+        syncProgress: String(tip.syncProgress || "0"),
+        syncPct,
+        synced: tipSynced,
+      };
+    } catch (err) {
+      relayError = err.message;
+    }
+  } else if (wantRelay) {
+    relayError = localRelayDetected
+      ? "cardano-cli binary missing"
+      : `local cardano-node socket not ready (${localRelaySocketPath || "unset"})`;
+  }
+
+  if (requireLocalRelay && (!relayTip || !relayTip.synced)) {
+    return {
+      chain: "cardano",
+      network: netCfg.network,
+      verified: false,
+      localDaemon: localRelayDetected,
+      proofMethod: "cardano-node-v11.1.3-ouroboros-p2p-relay+mithril-spo-stm",
+      relayBlock: relayTip?.block || 0,
+      relaySlot: relayTip?.slot || 0,
+      relayHash: relayTip?.hash || "",
+      relayEra: relayTip?.era || "",
+      relaySyncProgress: relayTip?.syncProgress || "0.00",
+      error: relayError || `Local cardano-node relay syncing (${relayTip?.syncProgress || "0"}%)`,
+      latencyMs: Date.now() - started,
+      checkedAt: new Date().toISOString(),
+    };
+  }
+
+  if (!wantRelay && cache?.lastResult?.verified && Date.now() - (cache.lastCheckedAt || 0) < refreshIntervalMs) {
     return { ...cache.lastResult, cached: true };
   }
 
-  const localRelayDetected = Boolean(localRelaySocketPath && fs.existsSync(localRelaySocketPath));
+  let meta = null;
+  if (cache?.mithrilMeta && Date.now() - (cache.mithrilCheckedAt || 0) < refreshIntervalMs) {
+    meta = cache.mithrilMeta;
+  } else {
+    fs.mkdirSync(dataDir, { recursive: true });
+    const env = {
+      ...process.env,
+      HOME: dataDir,
+      AGGREGATOR_ENDPOINT: effectiveAgg,
+      GENESIS_VERIFICATION_KEY: effectiveVk,
+    };
+    try {
+      const listOut = await execFileAsync(mithrilBin, ["mithril-stake-distribution", "list", "--json"], {
+        env,
+        timeout: 25000,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+      const list = parseMithrilJsonArray(listOut.stdout);
+      if (!Array.isArray(list) || list.length === 0) {
+        throw new Error("Empty Mithril stake distribution list");
+      }
+      const latest = list[0];
+      const artifactHash = String(latest.hash || "");
+      const certificateHash = String(latest.certificate_hash || "");
+      const epoch = Number(latest.epoch || 0);
+      if (!artifactHash || !certificateHash) {
+        throw new Error("Missing hash or certificate_hash in Mithril list");
+      }
+
+      const metaPath = path.join(dataDir, `verified-${artifactHash}.json`);
+      if (fs.existsSync(metaPath)) {
+        meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+      } else {
+        await execFileAsync(
+          mithrilBin,
+          ["mithril-stake-distribution", "download", artifactHash, "--download-dir", dataDir],
+          {
+            env,
+            timeout: 90000,
+            maxBuffer: 4 * 1024 * 1024,
+          }
+        );
+
+        const downloadedFile = path.join(dataDir, `mithril_stake_distribution-${artifactHash}.json`);
+        if (!fs.existsSync(downloadedFile)) {
+          throw new Error(`Expected verified artifact not found: ${downloadedFile}`);
+        }
+        const stat = fs.statSync(downloadedFile);
+        let signerCount = null;
+        try {
+          const parsed = JSON.parse(fs.readFileSync(downloadedFile, "utf8"));
+          if (parsed && typeof parsed.signers_with_stake === "object") {
+            signerCount = Array.isArray(parsed.signers_with_stake)
+              ? parsed.signers_with_stake.length
+              : Object.keys(parsed.signers_with_stake).length;
+          }
+        } catch {
+          // ignore structure variations across Mithril client releases
+        }
+
+        meta = {
+          epoch,
+          artifactHash,
+          certificateHash,
+          artifactBytes: stat.size,
+          signerCount,
+          verifiedAt: new Date().toISOString(),
+        };
+        fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2));
+
+        for (const f of fs.readdirSync(dataDir)) {
+          if (f.startsWith("mithril_stake_distribution-") && !f.includes(artifactHash)) {
+            fs.rmSync(path.join(dataDir, f), { force: true });
+          }
+          if (f.startsWith("verified-") && !f.includes(artifactHash)) {
+            fs.rmSync(path.join(dataDir, f), { force: true });
+          }
+        }
+      }
+      if (cache) {
+        cache.mithrilMeta = meta;
+        cache.mithrilCheckedAt = Date.now();
+      }
+    } catch (err) {
+      if (!relayTip?.synced) {
+        return {
+          chain: "cardano",
+          network: netCfg.network,
+          verified: false,
+          localDaemon: Boolean(relayTip?.synced),
+          proofMethod: wantRelay
+            ? "cardano-node-v11.1.3-ouroboros-p2p-relay+mithril-spo-stm"
+            : "mithril-v0.13.9-spo-stm-genesis-vk",
+          error: err.message,
+          latencyMs: Date.now() - started,
+          checkedAt: new Date().toISOString(),
+        };
+      }
+    }
+  }
+
   const ouroborosRelayProbes = await Promise.all([
     probeTcpPort("backbone.cardano.iog.io", 3001, 2000),
     probeTcpPort("backbone.mainnet.emurgornd.com", 3001, 2000),
   ]).catch(() => [false, false]);
   const ouroborosRelaysReachable = ouroborosRelayProbes.filter(Boolean).length;
 
-  fs.mkdirSync(dataDir, { recursive: true });
-  const env = {
-    ...process.env,
-    HOME: dataDir,
-    AGGREGATOR_ENDPOINT: aggregatorUrl,
-    GENESIS_VERIFICATION_KEY: genesisVk,
+  const isLocalRelayActive = Boolean(relayTip?.synced);
+  const result = {
+    chain: "cardano",
+    network: netCfg.network,
+    verified: Boolean(isLocalRelayActive || meta?.certificateHash),
+    localDaemon: isLocalRelayActive,
+    proofMethod: isLocalRelayActive
+      ? "cardano-node-v11.1.3-ouroboros-p2p-relay+mithril-spo-stm"
+      : "mithril-v0.13.9-spo-stm-genesis-vk",
+    epoch: relayTip?.epoch || meta?.epoch || 0,
+    artifactHash: meta?.artifactHash || "",
+    certificateHash: meta?.certificateHash || "",
+    artifactBytes: meta?.artifactBytes || 0,
+    signerCount: meta?.signerCount ?? null,
+    relayBlock: relayTip?.block || 0,
+    relaySlot: relayTip?.slot || 0,
+    relayHash: relayTip?.hash || "",
+    relayEra: relayTip?.era || "",
+    relaySyncProgress: relayTip?.syncProgress || null,
+    ouroborosRelaysReachable,
+    genesisVkPrefix: effectiveVk.slice(0, 20),
+    latencyMs: Date.now() - started,
+    checkedAt: new Date().toISOString(),
+    cached: false,
   };
 
-  try {
-    const listOut = await execFileAsync(mithrilBin, ["mithril-stake-distribution", "list", "--json"], {
-      env,
-      timeout: 25000,
-      maxBuffer: 4 * 1024 * 1024,
-    });
-    const list = parseMithrilJsonArray(listOut.stdout);
-    if (!Array.isArray(list) || list.length === 0) {
-      throw new Error("Empty Mithril stake distribution list");
-    }
-    const latest = list[0];
-    const artifactHash = String(latest.hash || "");
-    const certificateHash = String(latest.certificate_hash || "");
-    const epoch = Number(latest.epoch || 0);
-    if (!artifactHash || !certificateHash) {
-      throw new Error("Missing hash or certificate_hash in Mithril list");
-    }
-
-    const metaPath = path.join(dataDir, `verified-${artifactHash}.json`);
-    let meta = null;
-    if (fs.existsSync(metaPath)) {
-      meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
-    } else {
-      await execFileAsync(
-        mithrilBin,
-        ["mithril-stake-distribution", "download", artifactHash, "--download-dir", dataDir],
-        {
-          env,
-          timeout: 90000,
-          maxBuffer: 4 * 1024 * 1024,
-        }
-      );
-
-      const downloadedFile = path.join(dataDir, `mithril_stake_distribution-${artifactHash}.json`);
-      if (!fs.existsSync(downloadedFile)) {
-        throw new Error(`Expected verified artifact not found: ${downloadedFile}`);
-      }
-      const stat = fs.statSync(downloadedFile);
-      let signerCount = null;
-      try {
-        const parsed = JSON.parse(fs.readFileSync(downloadedFile, "utf8"));
-        if (parsed && typeof parsed.signers_with_stake === "object") {
-          signerCount = Array.isArray(parsed.signers_with_stake)
-            ? parsed.signers_with_stake.length
-            : Object.keys(parsed.signers_with_stake).length;
-        }
-      } catch {
-        // ignore structure variations across Mithril client releases
-      }
-
-      meta = {
-        epoch,
-        artifactHash,
-        certificateHash,
-        artifactBytes: stat.size,
-        signerCount,
-        verifiedAt: new Date().toISOString(),
-      };
-      fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2));
-
-      // Keep disk usage tiny (<5 MB) by pruning older stake-distribution artifacts
-      for (const f of fs.readdirSync(dataDir)) {
-        if (f.startsWith("mithril_stake_distribution-") && !f.includes(artifactHash)) {
-          fs.rmSync(path.join(dataDir, f), { force: true });
-        }
-        if (f.startsWith("verified-") && !f.includes(artifactHash)) {
-          fs.rmSync(path.join(dataDir, f), { force: true });
-        }
-      }
-    }
-
-    const result = {
-      chain: "cardano",
-      network,
-      verified: true,
-      localDaemon: localRelayDetected,
-      proofMethod: localRelayDetected
-        ? "cardano-node-local-relay+mithril-spo-stm-genesis-vk"
-        : "mithril-v0.13.9-spo-stm-genesis-vk",
-      epoch: meta.epoch,
-      artifactHash: meta.artifactHash,
-      certificateHash: meta.certificateHash,
-      artifactBytes: meta.artifactBytes,
-      signerCount: meta.signerCount,
-      ouroborosRelaysReachable,
-      genesisVkPrefix: genesisVk.slice(0, 20),
-      latencyMs: Date.now() - started,
-      checkedAt: new Date().toISOString(),
-      cached: false,
-    };
-
-    if (cache) {
-      cache.lastResult = result;
-      cache.lastCheckedAt = Date.now();
-    }
-    return result;
-  } catch (err) {
-    return {
-      chain: "cardano",
-      network,
-      verified: false,
-      proofMethod: "mithril-v0.13.9-spo-stm-genesis-vk",
-      error: err.message,
-      latencyMs: Date.now() - started,
-      checkedAt: new Date().toISOString(),
-    };
+  if (cache) {
+    cache.lastResult = result;
+    cache.lastCheckedAt = Date.now();
   }
+  return result;
 }
 
 /**
@@ -824,14 +947,46 @@ export async function verifyStellarXdrQuorum({
   };
 }
 
+async function probeLocalMidnightIndexer(localIndexerPort = 18088) {
+  if (!localIndexerPort) return { live: false, indexedHeight: 0, indexedHash: null };
+  try {
+    const liveRes = await fetch(`http://127.0.0.1:${localIndexerPort}/live`, {
+      signal: AbortSignal.timeout(2500),
+    });
+    if (!liveRes.ok) {
+      return { live: false, indexedHeight: 0, indexedHash: null, error: `HTTP ${liveRes.status} on /live` };
+    }
+    const gql = await fetchJson(
+      `http://127.0.0.1:${localIndexerPort}/api/v4/graphql`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ query: "{ block { height hash } }" }),
+      },
+      3000
+    );
+    const blk = gql?.data?.block || null;
+    return {
+      live: true,
+      indexedHeight: Number(blk?.height || 0),
+      indexedHash: blk?.hash ? String(blk.hash) : null,
+    };
+  } catch (err) {
+    return { live: false, indexedHeight: 0, indexedHash: null, error: err.message };
+  }
+}
+
 /**
- * 4. Midnight: local pruned midnight-node FIRST (GRANDPA finalized head + SCALE Blake2b-256),
- *    falling back cleanly to multi-endpoint Substrate finalized header + RFC-7693 Blake2b-256 verification.
+ * 4. Midnight: local pruned `midnight-node` + local `indexer-standalone` SQLite GraphQL verifier FIRST,
+ *    combining local SQLite indexing with Substrate SCALE RFC-7693 Blake2b-256 finalized header proofs.
  */
 export async function verifyMidnightFinalized({
   localRpcPort = 19944,
+  localIndexerPort = 18088,
   tryLocalDaemon = true,
   requireLocalDaemon = false,
+  tryLocalIndexer = true,
+  requireLocalIndexer = false,
   endpoints = [
     "https://midnight.runonevernode.cloud/rpc",
     "wss://rpc.preview.midnight.network",
@@ -839,6 +994,11 @@ export async function verifyMidnightFinalized({
   network = "preview",
 } = {}) {
   const started = Date.now();
+  const idxProbe = tryLocalIndexer
+    ? await probeLocalMidnightIndexer(localIndexerPort)
+    : { live: false, indexedHeight: 0, indexedHash: null };
+  const localIndexerHealthy = Boolean(idxProbe.live && idxProbe.indexedHeight >= 1);
+
   if (tryLocalDaemon && localRpcPort) {
     const localUrl = `http://127.0.0.1:${localRpcPort}`;
     try {
@@ -846,13 +1006,21 @@ export async function verifyMidnightFinalized({
       const finalizedHash = await substrateRpc(localUrl, "chain_getFinalizedHead", [], 4000);
       const header = await substrateRpc(localUrl, "chain_getHeader", [finalizedHash], 4000);
       const check = verifySubstrateHeaderBlake2b(header, finalizedHash);
-      if (check.valid && !health?.isSyncing && Number(health?.peers || 0) >= 1) {
+      const isDev = String(network || "").toLowerCase() === "dev" || String(network || "").toLowerCase() === "undeployed";
+      const peersOk = isDev ? true : Number(health?.peers || 0) >= 1;
+      if (check.valid && !health?.isSyncing && peersOk) {
+        const verified = Boolean(!requireLocalIndexer || localIndexerHealthy);
         return {
           chain: "midnight",
           network,
-          verified: true,
+          verified,
           localDaemon: true,
-          proofMethod: "midnight-node-local-p2p-grandpa+blake2b256",
+          localIndexer: localIndexerHealthy,
+          indexedHeight: idxProbe.indexedHeight,
+          indexedHash: idxProbe.indexedHash,
+          proofMethod: localIndexerHealthy
+            ? "midnight-node+indexer-local-grandpa-sqlite"
+            : "midnight-node-local-p2p-grandpa+blake2b256",
           height: check.blockNumber,
           finalizedHash: check.computedHash,
           stateRoot: check.stateRoot,
@@ -860,6 +1028,7 @@ export async function verifyMidnightFinalized({
           p2pPeers: Number(health?.peers || 0),
           quorumSources: 1,
           sourcesQueried: 1,
+          error: verified ? undefined : idxProbe.error || `Local indexer-standalone indexing (${idxProbe.indexedHeight})`,
           latencyMs: Date.now() - started,
           checkedAt: new Date().toISOString(),
         };
@@ -870,6 +1039,8 @@ export async function verifyMidnightFinalized({
           network,
           verified: false,
           localDaemon: true,
+          localIndexer: localIndexerHealthy,
+          indexedHeight: idxProbe.indexedHeight,
           proofMethod: "midnight-node-local-p2p-grandpa+blake2b256",
           error: `Local midnight-node syncing=${Boolean(health?.isSyncing)} peers=${Number(health?.peers || 0)}`,
           latencyMs: Date.now() - started,
@@ -883,6 +1054,8 @@ export async function verifyMidnightFinalized({
           network,
           verified: false,
           localDaemon: true,
+          localIndexer: localIndexerHealthy,
+          indexedHeight: idxProbe.indexedHeight,
           proofMethod: "midnight-node-local-p2p-grandpa+blake2b256",
           error: `Local midnight-node unreachable: ${err.message}`,
           latencyMs: Date.now() - started,
@@ -890,6 +1063,21 @@ export async function verifyMidnightFinalized({
         };
       }
     }
+  }
+
+  if (requireLocalIndexer && !localIndexerHealthy) {
+    return {
+      chain: "midnight",
+      network,
+      verified: false,
+      localDaemon: false,
+      localIndexer: false,
+      indexedHeight: idxProbe.indexedHeight,
+      proofMethod: "midnight-local-sqlite-indexer+scale-blake2b256",
+      error: idxProbe.error || `Local indexer-standalone live=${idxProbe.live} height=${idxProbe.indexedHeight}`,
+      latencyMs: Date.now() - started,
+      checkedAt: new Date().toISOString(),
+    };
   }
 
   const probes = await Promise.all(
@@ -920,7 +1108,12 @@ export async function verifyMidnightFinalized({
       chain: "midnight",
       network,
       verified: false,
-      proofMethod: "substrate-scale-blake2b256-finality",
+      localDaemon: false,
+      localIndexer: localIndexerHealthy,
+      indexedHeight: idxProbe.indexedHeight,
+      proofMethod: localIndexerHealthy
+        ? "midnight-local-sqlite-indexer+scale-blake2b256"
+        : "substrate-scale-blake2b256-finality",
       error: probes.map((p) => `${p.endpoint}: ${p.error}`).join("; "),
       latencyMs: Date.now() - started,
       checkedAt: new Date().toISOString(),
@@ -941,9 +1134,14 @@ export async function verifyMidnightFinalized({
   return {
     chain: "midnight",
     network,
-    verified: Boolean(validProbes.length >= 1 && !hashConflict && spread <= 5),
+    verified: Boolean(validProbes.length >= 1 && !hashConflict && spread <= 5 && (!requireLocalIndexer || localIndexerHealthy)),
     localDaemon: false,
-    proofMethod: "substrate-scale-blake2b256-finality",
+    localIndexer: localIndexerHealthy,
+    indexedHeight: idxProbe.indexedHeight,
+    indexedHash: idxProbe.indexedHash,
+    proofMethod: localIndexerHealthy
+      ? "midnight-local-sqlite-indexer+scale-blake2b256"
+      : "substrate-scale-blake2b256-finality",
     height: best.height,
     finalizedHash: best.finalizedHash,
     stateRoot: best.stateRoot,

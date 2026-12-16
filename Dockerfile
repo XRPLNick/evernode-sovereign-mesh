@@ -64,10 +64,10 @@ ARG HELIOS_VERSION=0.12.2
 ARG HELIOS_SHA256=1fd773576b54040cd2c6e28d1f5b4103b0bbc22fffe77344ffea8fe9b8f108d8
 
 LABEL org.opencontainers.image.title="evernode-sovereign-mesh" \
-      org.opencontainers.image.description="Modular Programmable HotPocket BFT Multi-Chain Platform with Bitcoin Core v32.1, Portable Ethereum Helios v0.12.2, Cardano Mithril, and 12 Blockchain Adapters on Evernode" \
+      org.opencontainers.image.description="Modular Programmable HotPocket BFT Multi-Chain Platform with Bitcoin Core v32.1, Portable Ethereum Helios v0.12.2, Cardano Relay/Mithril, Stellar Core, Midnight Node+Indexer, Xahaud, and 12 Blockchain Adapters on Evernode" \
       org.opencontainers.image.source="https://github.com/XRPLNick/evernode-sovereign-mesh" \
       org.opencontainers.image.licenses="Apache-2.0" \
-      org.opencontainers.image.version="3.1.0"
+      org.opencontainers.image.version="3.2.0"
 
 ENV DEBIAN_FRONTEND=noninteractive \
     BITCOIN_NETWORK=signet \
@@ -124,13 +124,15 @@ COPY container/entrypoint.sh /opt/sovereign-mesh/container/entrypoint.sh
 COPY container/bootstrap-bundle-daemon.mjs /opt/sovereign-mesh/container/bootstrap-bundle-daemon.mjs
 COPY container/cgroup-telemetry.mjs /opt/sovereign-mesh/container/cgroup-telemetry.mjs
 COPY container/daemons.mjs /opt/sovereign-mesh/container/daemons.mjs
+COPY container/mesh-http-get.mjs /opt/sovereign-mesh/container/mesh-http-get.mjs
 COPY container/p2p-spv.mjs /opt/sovereign-mesh/container/p2p-spv.mjs
 COPY container/log-rotator.mjs /opt/sovereign-mesh/container/log-rotator.mjs
 COPY container/crypto-primitives.mjs /opt/sovereign-mesh/container/crypto-primitives.mjs
 COPY container/verifiers.mjs /opt/sovereign-mesh/container/verifiers.mjs
 COPY container/supervisor.mjs /opt/sovereign-mesh/container/supervisor.mjs
 COPY container/dashboard.html /opt/sovereign-mesh/container/dashboard.html
-RUN chmod +x /opt/sovereign-mesh/container/entrypoint.sh /opt/sovereign-mesh/container/supervisor.mjs /usr/local/bin/bitcoind /usr/local/bin/bitcoin-cli /usr/local/bin/mithril-client /usr/local/bin/helios
+RUN printf '#!/bin/sh\nexec /usr/bin/node /opt/sovereign-mesh/container/mesh-http-get.mjs "$@"\n' > /usr/local/bin/mesh-http-get && \
+    chmod +x /usr/local/bin/mesh-http-get /opt/sovereign-mesh/container/entrypoint.sh /opt/sovereign-mesh/container/supervisor.mjs /opt/sovereign-mesh/container/mesh-http-get.mjs /usr/local/bin/bitcoind /usr/local/bin/bitcoin-cli /usr/local/bin/mithril-client /usr/local/bin/helios
 
 # Verify all native binaries resolve cleanly inside Debian Trixie
 RUN set -e; \

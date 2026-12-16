@@ -1,0 +1,69 @@
+{
+  "name": "phase1-full-local-daemons",
+  "version": "3.2.0",
+  "chains": [
+    "bitcoin",
+    "ethereum",
+    "cardano",
+    "stellar",
+    "midnight",
+    "xahau"
+  ],
+  "validators": 3,
+  "consensus": {
+    "threshold": 66,
+    "roundtimeMs": 4000
+  },
+  "chainOptions": {
+    "bitcoin": {
+      "network": "mainnet",
+      "requireFullSync": true,
+      "assumeValid": true,
+      "autoAssumeUtxo": true,
+      "deleteAssumeUtxoAfterLoad": true
+    },
+    "ethereum": {
+      "network": "mainnet"
+    },
+    "cardano": {
+      "network": "preview",
+      "mode": "relay",
+      "localDaemon": true,
+      "requireLocalRelay": true,
+      "requireFullSync": true,
+      "useMithrilBootstrap": true
+    },
+    "stellar": {
+      "network": "pubnet",
+      "localDaemon": true,
+      "requireLocalDaemon": true
+    },
+    "midnight": {
+      "network": "preview",
+      "localIndexer": true,
+      "requireLocalIndexer": true
+    },
+    "xahau": {
+      "network": "mainnet",
+      "localDaemon": true,
+      "requireLocalDaemon": true
+    }
+  },
+  "deployment": {
+    "mode": "public",
+    "pinnedHosts": [],
+    "minRamMb": 6200,
+    "minDiskMb": 48000,
+    "minReputation": 100,
+    "maxFeeEvr": 0.03,
+    "distinctIpPreferred": true,
+    "distinctIpRequired": true,
+    "distinctSubnet16Required": true,
+    "distinctRootDomainRequired": false,
+    "distinctAsnRequired": true,
+    "bitcoinNetwork": "mainnet"
+  },
+  "app": {
+    "entry": "./app.cjs"
+  }
+}

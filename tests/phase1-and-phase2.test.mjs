@@ -17,16 +17,22 @@ import {
   verifyZcashEquihashHeader,
 } from "../container/crypto-primitives.mjs";
 import {
+  bootstrapBitcoinMainnetAssumeUtxo,
+  bootstrapCardanoMithrilDb,
   buildAlgodDaemonSpec,
   buildBitcoindDaemonSpec,
+  buildCardanoRelaySpec,
   buildDogecoindDaemonSpec,
   buildLitecoindDaemonSpec,
+  buildMidnightIndexerSpec,
   buildMidnightNodeSpec,
   buildRippledDaemonSpec,
   buildStellarCoreWatcherSpec,
   buildXahaudDaemonSpec,
+  getCardanoNetworkConfig,
   maybeLoadBitcoinAssumeUtxo,
 } from "../container/daemons.mjs";
+import { selectRequiredPhase1Packs } from "../container/bootstrap-bundle-daemon.mjs";
 import { resolveSeedIps } from "../container/p2p-spv.mjs";
 import {
   BUILTIN_CHAIN_IDS,
@@ -68,23 +74,33 @@ test("Phase 1 hardware guardrails & dynamic per-chain resource sizing protect Ev
   assert.equal(btcMainOk.valid, true);
   assert.ok(btcMainOk.resourceEstimate.recommendedDiskMb >= 23000);
 
-  // Cardano full relay in public mode MUST fail; in pinned high-RAM mode passes
+  // Cardano full relay on mainnet in public mode MUST fail; preview relay in public mode with >=3GB/28GB passes; mainnet in pinned high-RAM passes
   const cardanoRelayPublic = validateMeshConfig({
     name: "cardano-relay-pub",
     chains: ["cardano"],
     validators: 3,
-    chainOptions: { cardano: { mode: "relay" } },
+    chainOptions: { cardano: { mode: "relay", network: "mainnet" } },
     deployment: { mode: "public", minRamMb: 4096, minDiskMb: 50000 },
     app: { entry: "./examples/flagship-6chain/app.cjs" },
   });
   assert.equal(cardanoRelayPublic.valid, false);
   assert.match(cardanoRelayPublic.errors.join(" "), /Cardano full relay mode/);
 
+  const cardanoPreviewRelayPublic = validateMeshConfig({
+    name: "cardano-preview-relay-pub",
+    chains: ["cardano"],
+    validators: 3,
+    chainOptions: { cardano: { mode: "relay", network: "preview" } },
+    deployment: { mode: "public", minRamMb: 6200, minDiskMb: 48000 },
+    app: { entry: "./examples/phase1-full-local-daemons/app.cjs" },
+  });
+  assert.equal(cardanoPreviewRelayPublic.valid, true);
+
   const cardanoRelayPinned = validateMeshConfig({
     name: "cardano-relay-pinned",
     chains: ["cardano"],
     validators: 3,
-    chainOptions: { cardano: { mode: "relay" } },
+    chainOptions: { cardano: { mode: "relay", network: "mainnet" } },
     deployment: {
       mode: "pinned",
       pinnedHosts: [
@@ -136,18 +152,34 @@ test("Phase 1 & Phase 2 local daemon spec builders write bounded configs & verif
       assumeValid: false,
     });
     assert.ok(btcMain.args.includes("-prune=550"));
-    assert.ok(btcMain.args.includes("-dbcache=1024"));
+    assert.ok(btcMain.args.includes("-dbcache=1536"));
+    assert.ok(btcMain.args.includes("-par=4"));
+    assert.ok(btcMain.args.includes("-maxconnections=16"));
     assert.ok(btcMain.args.includes("-assumevalid=0"));
     assert.ok(!btcMain.args.includes("-signet"));
+
+    // Mainnet defaults to Bitcoin Core's compiled-in assumevalid unless explicitly disabled
+    const btcMainDefault = buildBitcoindDaemonSpec({
+      binPath: "/usr/local/bin/bitcoind",
+      dataDir: path.join(tmp, "btc2"),
+      rpcPass: "secret123",
+      network: "mainnet",
+    });
+    assert.ok(!btcMainDefault.args.includes("-assumevalid=0"));
 
     const stellar = buildStellarCoreWatcherSpec({
       binPath: "/usr/local/bin/stellar-core",
       dataDir: path.join(tmp, "stellar"),
+      httpGetBin: "/contract/sovereign-mesh/bin/mesh-http-get",
       initializeDb: false,
     });
     const stellarCfg = fs.readFileSync(stellar.cfgPath, "utf8");
     assert.match(stellarCfg, /CATCHUP_RECENT=0/);
     assert.match(stellarCfg, /sqlite3:\/\//);
+    assert.match(stellarCfg, /LOG_FILE_PATH=""/);
+    assert.doesNotMatch(stellarCfg, /AUTOMATIC_MAINTENANCE_/);
+    assert.match(stellarCfg, /mesh-http-get https:\/\/history\.stellar\.org/);
+    assert.match(stellarCfg, /www\.franklintempleton\.com/);
 
     const xahau = buildXahaudDaemonSpec({
       binPath: "/usr/local/bin/xahaud",
@@ -157,12 +189,71 @@ test("Phase 1 & Phase 2 local daemon spec builders write bounded configs & verif
     assert.match(xahauCfg, /online_delete=256/);
     assert.match(xahauCfg, /21337/);
 
-    const mid = buildMidnightNodeSpec({
+    const midDev = buildMidnightNodeSpec({
       binPath: "/usr/local/bin/midnight-node",
-      dataDir: path.join(tmp, "midnight"),
+      dataDir: path.join(tmp, "midnight-dev"),
+      chain: "dev",
     });
-    assert.ok(mid.args.includes("--state-pruning"));
-    assert.ok(mid.args.includes("256"));
+    assert.equal(midDev.env.CFG_PRESET, "dev");
+    assert.match(midDev.env.APPEND_ARGS, /--rpc-port 19944/);
+
+    const midPreviewDb = buildMidnightNodeSpec({
+      binPath: "/usr/local/bin/midnight-node",
+      dataDir: path.join(tmp, "midnight-prev-db"),
+      chain: "preview",
+      dbSyncPostgresUrl: "postgres://user:pass@127.0.0.1:5432/cexplorer",
+    });
+    assert.equal(midPreviewDb.env.CFG_PRESET, "preview");
+    assert.match(midPreviewDb.env.APPEND_ARGS, /--state-pruning 256/);
+
+    const midPreviewSkip = buildMidnightNodeSpec({
+      binPath: "/usr/local/bin/midnight-node",
+      dataDir: path.join(tmp, "midnight-prev"),
+      chain: "preview",
+    });
+    assert.equal(midPreviewSkip.skipReason, "midnight_live_network_requires_db_sync_postgres");
+
+    const midIdx = buildMidnightIndexerSpec({
+      binPath: "/usr/local/bin/indexer-standalone",
+      dataDir: path.join(tmp, "midnight-idx"),
+      network: "preview",
+      apiPort: 18088,
+    });
+    assert.equal(midIdx.env.APP__APPLICATION__NETWORK_ID, "preview");
+    assert.equal(midIdx.env.APP__INFRA__API__PORT, "18088");
+    assert.equal(midIdx.env.APP__INFRA__API__CONTRACT_STATE_CACHE__MAX_CAPACITY, "128MiB");
+    assert.ok(fs.existsSync(midIdx.secretPath));
+    assert.ok(fs.existsSync(midIdx.blockfrostPath));
+
+    const cardanoSpec = buildCardanoRelaySpec({
+      binPath: "/usr/local/bin/cardano-node",
+      dataDir: path.join(tmp, "cardano"),
+      network: "preview",
+    });
+    assert.equal(cardanoSpec.network, "preview");
+    assert.ok(cardanoSpec.args.includes("-M3072m"));
+    assert.deepEqual(getCardanoNetworkConfig("preview").cliNetworkArgs, ["--testnet-magic", "2"]);
+    assert.deepEqual(getCardanoNetworkConfig("mainnet").cliNetworkArgs, ["--mainnet"]);
+
+    let mithrilCalledArgs = null;
+    const mithrilBoot = await bootstrapCardanoMithrilDb({
+      mithrilBin: "/usr/local/bin/mithril-client",
+      dataDir: path.join(tmp, "cardano-mithril"),
+      network: "preview",
+      execFileFn: async (_bin, args, opts) => {
+        mithrilCalledArgs = { args, env: opts.env };
+        return { stdout: "ok", stderr: "" };
+      },
+    });
+    assert.equal(mithrilBoot.bootstrapped, true);
+    assert.deepEqual(mithrilCalledArgs.args.slice(0, 3), ["cardano-db", "download", "latest"]);
+    assert.match(mithrilCalledArgs.env.AGGREGATOR_ENDPOINT, /pre-release-preview/);
+
+    // Verify modular Phase 1 pack selection
+    const packsAll = selectRequiredPhase1Packs(
+      JSON.parse(fs.readFileSync(path.resolve(__dirname, "../examples/phase1-full-local-daemons/mesh.json"), "utf8"))
+    );
+    assert.deepEqual(packsAll.sort(), ["cardano", "midnight", "stellar", "xahau"]);
 
     const xrpl = buildRippledDaemonSpec({
       binPath: "/usr/local/bin/rippled",
@@ -178,7 +269,7 @@ test("Phase 1 & Phase 2 local daemon spec builders write bounded configs & verif
     const algo = buildAlgodDaemonSpec({ binPath: "/bin/algod", dataDir: path.join(tmp, "algo"), token: "tok1" });
     assert.equal(JSON.parse(fs.readFileSync(algo.cfgPath, "utf8")).Archival, false);
 
-    // AssumeUTXO SHA-256 verification (pass & mismatch rejection)
+    // AssumeUTXO SHA-256 verification (pass & mismatch rejection) + automatic bootstrapper
     const snapFile = path.join(tmp, "utxo.dat");
     fs.writeFileSync(snapFile, "mock-utxo-snapshot-bytes");
     const goodSha = crypto.createHash("sha256").update("mock-utxo-snapshot-bytes").digest("hex");
@@ -192,18 +283,49 @@ test("Phase 1 & Phase 2 local daemon spec builders write bounded configs & verif
         }),
       /SHA-256 mismatch/
     );
-    let rpcCalled = false;
+    let rpcTimeoutSeen = 0;
     const loaded = await maybeLoadBitcoinAssumeUtxo({
-      rpcCall: async (method) => {
-        rpcCalled = method === "loadtxoutset";
+      rpcCall: async (method, _params, timeoutMs) => {
+        if (method === "loadtxoutset") rpcTimeoutSeen = timeoutMs;
         return { coins_loaded: 100 };
       },
       snapshotPath: snapFile,
       expectedSha256: goodSha,
       markerDir: tmp,
     });
-    assert.equal(rpcCalled, true);
+    assert.equal(rpcTimeoutSeen, 2700000);
     assert.equal(loaded.loaded, true);
+
+    // bootstrapBitcoinMainnetAssumeUtxo waits for headers, downloads once, loads, and deletes .dat
+    const autoDir = path.join(tmp, "btc-auto");
+    fs.mkdirSync(autoDir, { recursive: true });
+    const waitRes = await bootstrapBitcoinMainnetAssumeUtxo({
+      rpcCall: async (m) => (m === "getblockchaininfo" ? { headers: 100000, blocks: 0, initialblockdownload: true } : { chainstates: [] }),
+      dataDir: autoDir,
+    });
+    assert.equal(waitRes.reason, "waiting_for_headers");
+
+    let autoLoadTimeout = 0;
+    const autoRes = await bootstrapBitcoinMainnetAssumeUtxo({
+      rpcCall: async (m, _p, t) => {
+        if (m === "getchainstates") return { chainstates: [{ blocks: 0 }] };
+        if (m === "getblockchaininfo") return { headers: 980404, blocks: 0, initialblockdownload: true };
+        if (m === "loadtxoutset") {
+          autoLoadTimeout = t;
+          return { coins_loaded: 150000000 };
+        }
+        return {};
+      },
+      dataDir: autoDir,
+      deleteAfterLoad: true,
+      downloadFn: async ({ destPath }) => {
+        fs.writeFileSync(destPath, "mock-965000-utxo");
+        return { destPath, bytes: 16, sha256: crypto.createHash("sha256").update("mock-965000-utxo").digest("hex") };
+      },
+    });
+    assert.equal(autoRes.loaded, true);
+    assert.equal(autoLoadTimeout, 2700000);
+    assert.equal(fs.existsSync(path.join(autoDir, "utxo-snapshot.dat")), false);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
