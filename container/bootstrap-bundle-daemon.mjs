@@ -21,9 +21,9 @@ import { execFileSync, spawn } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
 export const DEFAULT_PORTABLE_BINS_URL =
-  "https://github.com/XRPLNick/evernode-sovereign-mesh/releases/download/v2.2.0/sovereign-mesh-linux-amd64-bins-v2.2.0.tar.gz";
+  "https://github.com/XRPLNick/evernode-sovereign-mesh/releases/download/v3.1.0/sovereign-mesh-linux-amd64-bins-v3.1.0.tar.gz";
 export const DEFAULT_PORTABLE_BINS_SHA256 =
-  "3d24995a6fcc27318de8e175e8b4c6aae7f1b91a5d74ba27c75f87a8b129454d";
+  "28725c07ca2c4f329517d406f8fdde60423f00f34446460fceffa3d780bbd37c";
 
 const CONTRACT_DIR = process.argv[2] || process.env.CONTRACT_DIR || "/contract";
 const RUNTIME_DIR = path.join(CONTRACT_DIR, "sovereign-mesh");
