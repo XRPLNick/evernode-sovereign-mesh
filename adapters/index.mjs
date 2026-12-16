@@ -10,18 +10,26 @@ import { createRequire } from "node:module";
 import {
   DEFAULT_BEACON_RPCS,
   DEFAULT_EXECUTION_RPC,
+  DEFAULT_EXECUTION_RPCS,
   ETHEREUM_DEPOSIT_CONTRACT,
   buildHeliosDaemonSpec,
   formatWeiToEth,
   resolveVerifiedEthereumCheckpoint,
+  selectHealthyExecutionRpc,
   verifyEthereumHelios,
 } from "./ethereum.mjs";
 import {
+  verifyAlgorand,
   verifyBitcoinLocal,
   verifyCardanoMithril,
+  verifyDogecoin,
+  verifyLitecoin,
   verifyMidnightFinalized,
+  verifySolanaFinalized,
   verifyStellarXdrQuorum,
   verifyXahauQuorum,
+  verifyXrplLedger,
+  verifyZcashEquihash,
 } from "../container/verifiers.mjs";
 
 const require = createRequire(import.meta.url);
@@ -37,6 +45,12 @@ function registerBuiltinAdapters() {
     stellar: verifyStellarXdrQuorum,
     midnight: verifyMidnightFinalized,
     xahau: verifyXahauQuorum,
+    xrpl: verifyXrplLedger,
+    litecoin: verifyLitecoin,
+    dogecoin: verifyDogecoin,
+    algorand: verifyAlgorand,
+    solana: verifySolanaFinalized,
+    zcash: verifyZcashEquihash,
   };
 
   for (const spec of specs.listChainSpecs()) {
@@ -127,9 +141,11 @@ export async function runSelectedAdapters(chainIds, opts = {}) {
 export {
   DEFAULT_BEACON_RPCS,
   DEFAULT_EXECUTION_RPC,
+  DEFAULT_EXECUTION_RPCS,
   ETHEREUM_DEPOSIT_CONTRACT,
   buildHeliosDaemonSpec,
   formatWeiToEth,
   resolveVerifiedEthereumCheckpoint,
+  selectHealthyExecutionRpc,
   verifyEthereumHelios,
 };

@@ -185,10 +185,20 @@ export async function runMeshBenchmark({
           : chain === "cardano"
           ? `epoch=${sample.epoch}, cert=${String(sample.certificateHash || "").slice(0, 14)}…`
           : chain === "stellar"
-          ? `seq=${sample.sequence}, sources=${sample.quorumSources}/${sample.sourcesQueried}`
+          ? `seq=${sample.sequence}, local=${Boolean(sample.localDaemon)}, sources=${sample.quorumSources}/${sample.sourcesQueried}`
           : chain === "midnight"
-          ? `height=${sample.height}, sources=${sample.quorumSources}/${sample.sourcesQueried}`
-          : `ledger=${sample.ledgerIndex}, sources=${sample.quorumSources}/${sample.sourcesQueried}`,
+          ? `height=${sample.height}, local=${Boolean(sample.localDaemon)}, sources=${sample.quorumSources}/${sample.sourcesQueried}`
+          : chain === "xrpl" || chain === "xahau"
+          ? `ledger=${sample.ledgerIndex}, local=${Boolean(sample.localDaemon)}, sources=${sample.quorumSources}/${sample.sourcesQueried}`
+          : chain === "litecoin" || chain === "dogecoin"
+          ? `height=${sample.height}, peers=${sample.p2pPeers}, pow=${sample.powValid}, local=${Boolean(sample.localDaemon)}`
+          : chain === "algorand"
+          ? `round=${sample.round}, spRound=${sample.latestStateProofRound}, local=${Boolean(sample.localDaemon)}`
+          : chain === "solana"
+          ? `slot=${sample.slot}, epoch=${sample.epoch}, sources=${sample.quorumSources}/${sample.sourcesQueried}`
+          : chain === "zcash"
+          ? `height=${sample.height}, equihash=${sample.equihashValid}, saplingRoot=${String(sample.finalSaplingRoot || "").slice(0, 14)}…`
+          : `height=${sample.height || sample.ledgerIndex || 0}`,
     };
   }
 

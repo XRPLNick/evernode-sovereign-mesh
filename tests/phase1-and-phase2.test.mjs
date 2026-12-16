@@ -1,0 +1,510 @@
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+  blake2bPersonalized,
+  canonicalJson,
+  generateHpKeypair,
+  parseAndVerifyAuxPowHeader,
+  sha256Hex,
+  signWithHpKey,
+  verifyScryptHeaderPoW,
+  verifyZcashEquihashHeader,
+} from "../container/crypto-primitives.mjs";
+import {
+  buildAlgodDaemonSpec,
+  buildBitcoindDaemonSpec,
+  buildDogecoindDaemonSpec,
+  buildLitecoindDaemonSpec,
+  buildMidnightNodeSpec,
+  buildRippledDaemonSpec,
+  buildStellarCoreWatcherSpec,
+  buildXahaudDaemonSpec,
+  maybeLoadBitcoinAssumeUtxo,
+} from "../container/daemons.mjs";
+import {
+  BUILTIN_CHAIN_IDS,
+  computeRecommendedHostResources,
+  settlement,
+  validateMeshConfig,
+} from "../sdk/index.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const require = createRequire(import.meta.url);
+const cliRequire = createRequire(path.resolve(__dirname, "../cli/package.json"));
+const { evaluateAppCall, evaluateQuorumAttestations } = require("../contract/index.js");
+
+test("Phase 1 hardware guardrails & dynamic per-chain resource sizing protect Evernode containers", () => {
+  assert.equal(BUILTIN_CHAIN_IDS.length, 12);
+  for (const id of ["xrpl", "litecoin", "dogecoin", "algorand", "solana", "zcash"]) {
+    assert.ok(BUILTIN_CHAIN_IDS.includes(id), `missing Phase 2 chain ${id}`);
+  }
+
+  // Bitcoin Mainnet with < 22 GB disk MUST be rejected
+  const btcMainSmall = validateMeshConfig({
+    name: "btc-main-small",
+    chains: ["bitcoin", "xahau"],
+    validators: 5,
+    deployment: { mode: "public", bitcoinNetwork: "mainnet", minDiskMb: 12000 },
+    app: { entry: "./examples/btc-xahau-stellar-bridge/app.cjs" },
+  });
+  assert.equal(btcMainSmall.valid, false);
+  assert.match(btcMainSmall.errors.join(" "), /Bitcoin Mainnet pruned mode/);
+
+  // Bitcoin Mainnet with >= 25 GB disk passes
+  const btcMainOk = validateMeshConfig({
+    name: "btc-main-ok",
+    chains: ["bitcoin", "xahau"],
+    validators: 5,
+    deployment: { mode: "public", bitcoinNetwork: "mainnet", minRamMb: 4096, minDiskMb: 26000 },
+    app: { entry: "./examples/btc-xahau-stellar-bridge/app.cjs" },
+  });
+  assert.equal(btcMainOk.valid, true);
+  assert.ok(btcMainOk.resourceEstimate.recommendedDiskMb >= 23000);
+
+  // Cardano full relay in public mode MUST fail; in pinned high-RAM mode passes
+  const cardanoRelayPublic = validateMeshConfig({
+    name: "cardano-relay-pub",
+    chains: ["cardano"],
+    validators: 3,
+    chainOptions: { cardano: { mode: "relay" } },
+    deployment: { mode: "public", minRamMb: 4096, minDiskMb: 50000 },
+    app: { entry: "./examples/flagship-6chain/app.cjs" },
+  });
+  assert.equal(cardanoRelayPublic.valid, false);
+  assert.match(cardanoRelayPublic.errors.join(" "), /Cardano full relay mode/);
+
+  const cardanoRelayPinned = validateMeshConfig({
+    name: "cardano-relay-pinned",
+    chains: ["cardano"],
+    validators: 3,
+    chainOptions: { cardano: { mode: "relay" } },
+    deployment: {
+      mode: "pinned",
+      pinnedHosts: [
+        "rattiE73Lp7eCmJkNe5DLVf22xLkeJmNkM",
+        "rL4XSvxfcLRtTCEVQAk4Gbs24Lr3mrmuuP",
+        "rZErpN53xkrgogtDj3p1qLTHLRcHKoP8m",
+      ],
+      minRamMb: 24576,
+      minDiskMb: 250000,
+    },
+    app: { entry: "./examples/flagship-6chain/app.cjs" },
+  });
+  assert.equal(cardanoRelayPinned.valid, true);
+
+  // Solana full validator MUST always fail inside Evernode containers
+  const solFull = validateMeshConfig({
+    name: "sol-full-bad",
+    chains: ["solana"],
+    validators: 3,
+    chainOptions: { solana: { mode: "full-validator" } },
+    deployment: { mode: "public" },
+    app: { entry: "./examples/phase2-multichain-expansion/app.cjs" },
+  });
+  assert.equal(solFull.valid, false);
+  assert.match(solFull.errors.join(" "), /Solana full validator/);
+
+  // Resource estimate reflects localDaemon toggles accurately
+  const estLocal = computeRecommendedHostResources({
+    chains: ["xahau", "stellar", "midnight", "xrpl"],
+    chainOptions: {
+      xahau: { localDaemon: true },
+      stellar: { localDaemon: true },
+      midnight: { localDaemon: true },
+      xrpl: { localDaemon: true },
+    },
+  });
+  assert.ok(estLocal.recommendedRamMb >= 6000);
+  assert.ok(estLocal.recommendedDiskMb >= 22000);
+});
+
+test("Phase 1 & Phase 2 local daemon spec builders write bounded configs & verify AssumeUTXO SHA-256", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "smesh-daemons-"));
+  try {
+    const btcMain = buildBitcoindDaemonSpec({
+      binPath: "/usr/local/bin/bitcoind",
+      dataDir: path.join(tmp, "btc"),
+      rpcPass: "secret123",
+      network: "mainnet",
+      assumeValid: false,
+    });
+    assert.ok(btcMain.args.includes("-prune=550"));
+    assert.ok(btcMain.args.includes("-dbcache=1024"));
+    assert.ok(btcMain.args.includes("-assumevalid=0"));
+    assert.ok(!btcMain.args.includes("-signet"));
+
+    const stellar = buildStellarCoreWatcherSpec({
+      binPath: "/usr/local/bin/stellar-core",
+      dataDir: path.join(tmp, "stellar"),
+      initializeDb: false,
+    });
+    const stellarCfg = fs.readFileSync(stellar.cfgPath, "utf8");
+    assert.match(stellarCfg, /CATCHUP_RECENT=0/);
+    assert.match(stellarCfg, /sqlite3:\/\//);
+
+    const xahau = buildXahaudDaemonSpec({
+      binPath: "/usr/local/bin/xahaud",
+      dataDir: path.join(tmp, "xahau"),
+    });
+    const xahauCfg = fs.readFileSync(xahau.cfgPath, "utf8");
+    assert.match(xahauCfg, /online_delete=256/);
+    assert.match(xahauCfg, /21337/);
+
+    const mid = buildMidnightNodeSpec({
+      binPath: "/usr/local/bin/midnight-node",
+      dataDir: path.join(tmp, "midnight"),
+    });
+    assert.ok(mid.args.includes("--state-pruning"));
+    assert.ok(mid.args.includes("256"));
+
+    const xrpl = buildRippledDaemonSpec({
+      binPath: "/usr/local/bin/rippled",
+      dataDir: path.join(tmp, "xrpl"),
+    });
+    assert.match(fs.readFileSync(xrpl.cfgPath, "utf8"), /online_delete=256/);
+    assert.match(fs.readFileSync(xrpl.validatorsFile, "utf8"), /vl\.xrplf\.org/);
+
+    const ltc = buildLitecoindDaemonSpec({ binPath: "/bin/litecoind", dataDir: path.join(tmp, "ltc"), rpcPass: "p" });
+    assert.ok(ltc.args.includes("-prune=550"));
+    const doge = buildDogecoindDaemonSpec({ binPath: "/bin/dogecoind", dataDir: path.join(tmp, "doge"), rpcPass: "p" });
+    assert.ok(doge.args.includes("-prune=2200"));
+    const algo = buildAlgodDaemonSpec({ binPath: "/bin/algod", dataDir: path.join(tmp, "algo"), token: "tok1" });
+    assert.equal(JSON.parse(fs.readFileSync(algo.cfgPath, "utf8")).Archival, false);
+
+    // AssumeUTXO SHA-256 verification (pass & mismatch rejection)
+    const snapFile = path.join(tmp, "utxo.dat");
+    fs.writeFileSync(snapFile, "mock-utxo-snapshot-bytes");
+    const goodSha = crypto.createHash("sha256").update("mock-utxo-snapshot-bytes").digest("hex");
+    await assert.rejects(
+      () =>
+        maybeLoadBitcoinAssumeUtxo({
+          rpcCall: async () => ({ loaded: true }),
+          snapshotPath: snapFile,
+          expectedSha256: "00".repeat(32),
+          markerDir: tmp,
+        }),
+      /SHA-256 mismatch/
+    );
+    let rpcCalled = false;
+    const loaded = await maybeLoadBitcoinAssumeUtxo({
+      rpcCall: async (method) => {
+        rpcCalled = method === "loadtxoutset";
+        return { coins_loaded: 100 };
+      },
+      snapshotPath: snapFile,
+      expectedSha256: goodSha,
+      markerDir: tmp,
+    });
+    assert.equal(rpcCalled, true);
+    assert.equal(loaded.loaded, true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Litecoin & Dogecoin Genesis 80-byte scrypt(1024,1,1) PoW and AuxPoW verification work & reject tampering", () => {
+  // Litecoin Mainnet Genesis block #0
+  const ltcGenesisHex =
+    "010000000000000000000000000000000000000000000000000000000000000000000000d9ced4ed1130f7b7faad9be25323ffafa33232a17c3edf6cfd97bee6bafbdd97b9aa8e4ef0ff0f1ecd513f7c";
+  const ltcCheck = verifyScryptHeaderPoW(ltcGenesisHex);
+  assert.equal(ltcCheck.blockHash, "12a765e31ffd4059bada1e25190f6e98c99d9714d334efa41a195a7e7e04bfe2");
+  assert.equal(ltcCheck.powValid, true);
+
+  // Tampered nonce MUST fail Litecoin scrypt PoW
+  const badLtc = `${ltcGenesisHex.slice(0, 152)}00000000`;
+  assert.equal(verifyScryptHeaderPoW(badLtc).powValid, false);
+
+  // Dogecoin Mainnet Genesis block #0
+  const dogeGenesisHex =
+    "010000000000000000000000000000000000000000000000000000000000000000000000696ad20e2dd4365c7459b4a4a5af743d5e92c6da3229e6532cd605f6533f2a5b24a6a152f0ff0f1e67860100";
+  const dogeCheck = verifyScryptHeaderPoW(dogeGenesisHex);
+  assert.equal(dogeCheck.blockHash, "1a91e3dace36e2be3bf030a65679fe821aa1d6ef92e7c9902eb318182c355691");
+  assert.equal(dogeCheck.powValid, true);
+
+  // Non-AuxPoW header through parseAndVerifyAuxPowHeader
+  const dogeParsed = parseAndVerifyAuxPowHeader(Buffer.concat([Buffer.from(dogeGenesisHex, "hex"), Buffer.from([0x00])]));
+  assert.equal(dogeParsed.isAuxPow, false);
+  assert.equal(dogeParsed.powValid, true);
+  assert.equal(dogeParsed.nextOffset, 81);
+
+  // Synthesize a valid AuxPoW merged-mined header (version = 0x00620104, easy regtest-like target 0x207fffff)
+  const dsha = (b) => crypto.createHash("sha256").update(crypto.createHash("sha256").update(b).digest()).digest();
+  const childHdr = Buffer.alloc(80);
+  childHdr.writeInt32LE(0x00620104, 0);
+  childHdr.writeUInt32LE(0x207fffff, 72); // easy target for deterministic unit test
+  const childHashLE = dsha(childHdr);
+  // Minimal coinbase tx containing childHashLE in scriptSig
+  const scriptSig = Buffer.concat([Buffer.from("fabe6d6d", "hex"), childHashLE]);
+  const coinbaseTx = Buffer.concat([
+    Buffer.from("0100000001", "hex"),
+    Buffer.alloc(32, 0),
+    Buffer.from("ffffffff", "hex"),
+    Buffer.from([scriptSig.length]),
+    scriptSig,
+    Buffer.from("ffffffff0100000000000000000000000000", "hex"),
+  ]);
+  const cbHashLE = dsha(coinbaseTx);
+  const parentHdr = Buffer.alloc(80);
+  parentHdr.writeInt32LE(1, 0);
+  cbHashLE.copy(parentHdr, 36); // parent merkleRoot = cbHashLE (0-length coinbase branch)
+  parentHdr.writeUInt32LE(0x207fffff, 72);
+  // Find nonce where scrypt(parentHdr) <= 0x7fffff << (8*29) (usually nonce=0..3)
+  let found = false;
+  for (let n = 0; n < 100; n++) {
+    parentHdr.writeUInt32LE(n, 76);
+    if (verifyScryptHeaderPoW(parentHdr).powValid) {
+      found = true;
+      break;
+    }
+  }
+  assert.equal(found, true);
+  const auxSerialized = Buffer.concat([
+    childHdr,
+    coinbaseTx,
+    Buffer.alloc(32, 0), // hashBlock
+    Buffer.from([0x00]), // cbBranch len=0
+    Buffer.alloc(4, 0), // cbIndex=0
+    Buffer.from([0x00]), // chainBranch len=0
+    Buffer.alloc(4, 0), // chainIndex=0
+    parentHdr,
+    Buffer.from([0x00]), // txn_count=0
+  ]);
+  const auxOk = parseAndVerifyAuxPowHeader(auxSerialized, 0);
+  assert.equal(auxOk.isAuxPow, true);
+  assert.equal(auxOk.chainId, 0x62);
+  assert.equal(auxOk.parentMerkleMatch, true);
+  assert.equal(auxOk.auxCommittedInCoinbase, true);
+  assert.equal(auxOk.scryptPowValid, true);
+  assert.equal(auxOk.powValid, true);
+  assert.equal(auxOk.nextOffset, auxSerialized.length);
+
+  // Tamper parent merkle root -> MUST fail!
+  const tamperedAux = Buffer.from(auxSerialized);
+  tamperedAux[tamperedAux.length - 81 + 36] ^= 0xff;
+  const auxBad = parseAndVerifyAuxPowHeader(tamperedAux, 0);
+  assert.equal(auxBad.parentMerkleMatch, false);
+  assert.equal(auxBad.powValid, false);
+});
+
+test("Zcash RFC-7693 ZcashPoW personalized Blake2b & Equihash(200,9) verifier rejects invalid solutions", () => {
+  const pers = Buffer.alloc(16);
+  pers.write("ZcashPoW", 0, "ascii");
+  pers.writeUInt32LE(200, 8);
+  pers.writeUInt32LE(9, 12);
+  const d50 = blake2bPersonalized(Buffer.alloc(144), 50, pers);
+  assert.equal(d50.length, 50);
+
+  // Build synthetic 1,487-byte header with dummy solution -> MUST fail equihashValid cleanly
+  const badZcash = Buffer.alloc(1487, 0);
+  badZcash[140] = 0xfd;
+  badZcash.writeUInt16LE(1344, 141);
+  badZcash.writeUInt32LE(0x1f07ffff, 104);
+  const check = verifyZcashEquihashHeader(badZcash);
+  assert.equal(check.equihashValid, false);
+  assert.equal(check.powValid, false);
+});
+
+test("Phase 2 XRPL 4-of-5 MultiSign binary codec omits NetworkID and matches ripple-binary-codec byte-for-byte", () => {
+  const rippleBinaryCodec = cliRequire("ripple-binary-codec");
+  const validators = Array.from({ length: 5 }, () => generateHpKeypair()).sort((a, b) =>
+    a.publicKeyHex.localeCompare(b.publicKeyHex)
+  );
+  const vault = settlement.hpPubkeyToXrplAddress(generateHpKeypair().publicKeyHex);
+  const dest = settlement.hpPubkeyToXrplAddress(generateHpKeypair().publicKeyHex);
+
+  const payment = settlement.buildDeterministicXrplPayment({
+    account: vault,
+    destination: dest,
+    amountDrops: "1500000",
+    feeDrops: "100",
+    sequence: 42,
+    memoTypeUtf8: "smesh_xrpl",
+    memoDataUtf8: "phase2-test",
+  });
+  assert.equal(payment.chain, "xrpl");
+  assert.equal(payment.networkId, null);
+
+  // Verify official ripple-binary-codec decodes cleanly WITHOUT NetworkID!
+  const decodedUnsigned = rippleBinaryCodec.decode(payment.txBlobHex);
+  assert.equal(decodedUnsigned.TransactionType, "Payment");
+  assert.equal(decodedUnsigned.NetworkID, undefined);
+  assert.equal(decodedUnsigned.Account, vault);
+  assert.equal(decodedUnsigned.Destination, dest);
+  assert.equal(decodedUnsigned.Amount, "1500000");
+
+  // Co-sign with 4 of 5 validators (simulating offline 5th validator)
+  const shares = validators.slice(0, 4).map((v) => {
+    const payload = settlement.buildXahauMultisignSigningPayload(payment.txBlobHex, v.publicKeyHex);
+    return {
+      signingPubKeyHex: v.publicKeyHex.toUpperCase(),
+      signatureHex: settlement.signRawEd25519(payload, v.privateKeyHex).toString("hex").toUpperCase(),
+    };
+  });
+  const assembled = settlement.assembleSignedXrplMultisignBlob(payment, shares);
+  const decodedSigned = rippleBinaryCodec.decode(assembled.txBlobHex);
+  assert.equal(decodedSigned.Signers.length, 4);
+  assert.equal(decodedSigned.NetworkID, undefined);
+  // Re-encode with official ripple-binary-codec and assert EXACT byte-for-byte equality!
+  assert.equal(rippleBinaryCodec.encode(decodedSigned), assembled.txBlobHex);
+});
+
+test("Phase 2 Algorand 4-of-5 MultisigAddr, canonical MsgPack & Ed25519 msig assembly verify cleanly", () => {
+  const validators = Array.from({ length: 5 }, () => generateHpKeypair()).sort((a, b) =>
+    a.publicKeyHex.localeCompare(b.publicKeyHex)
+  );
+  const pubkeys = validators.map((v) => v.publicKeyHex);
+  const msig = settlement.deriveAlgorandMultisigAddress(pubkeys, 4, 1);
+  assert.equal(msig.address.length, 58);
+  assert.equal(settlement.decodeAlgorandAddress(msig.address).equals(msig.raw32), true);
+
+  // Solana address helper also produces valid Base58 32-byte key
+  const solAddr = settlement.hpPubkeyToSolanaAddress(pubkeys[0]);
+  assert.ok(solAddr.length >= 32 && solAddr.length <= 44);
+
+  const dest = settlement.hpPubkeyToAlgorandAddress(generateHpKeypair().publicKeyHex);
+  const genesisHashBase64 = crypto.createHash("sha256").update("testnet-v1.0-genesis").digest("base64");
+  const algoPay = settlement.buildDeterministicAlgorandPayment({
+    multisigAddress: msig.address,
+    validatorHpPubkeys: pubkeys,
+    threshold: 4,
+    destination: dest,
+    amountMicroAlgos: "250000",
+    feeMicroAlgos: 1000,
+    firstValid: 50000000,
+    lastValid: 50001000,
+    genesisId: "testnet-v1.0",
+    genesisHashBase64,
+    noteUtf8: "SMESH:phase2",
+  });
+  assert.equal(algoPay.chain, "algorand");
+  assert.equal(algoPay.expectedTxId.length, 52);
+
+  // 3 of 5 signatures MUST fail threshold 4
+  const signingBuf = Buffer.from(algoPay.digestHex, "hex");
+  const sigShares = validators.slice(0, 4).map((v) => ({
+    nodePubkey: v.publicKeyHex,
+    signatureHex: settlement.signRawEd25519(signingBuf, v.privateKeyHex).toString("hex"),
+  }));
+  assert.throws(() => settlement.assembleSignedAlgorandMultisigBlob(algoPay, sigShares.slice(0, 3)), /Insufficient valid Algorand/);
+
+  // 4 of 5 signatures MUST succeed and produce canonical MsgPack SignedTransaction (`0x82 "msig" ... "txn" ...`)
+  const assembled = settlement.assembleSignedAlgorandMultisigBlob(algoPay, sigShares);
+  assert.equal(assembled.signersUsedCount, 4);
+  assert.equal(assembled.txId, algoPay.expectedTxId);
+  assert.equal(assembled.signedTxnBytes[0], 0x82);
+  assert.ok(assembled.signedTxnBytes.includes(Buffer.from("msig", "ascii")));
+  assert.ok(assembled.signedTxnBytes.includes(Buffer.from("txn", "ascii")));
+});
+
+test("Phase 2 6-chain BFT quorum & phase2-multichain-expansion app commit deterministically and reject forks/replays", () => {
+  const validators = Array.from({ length: 5 }, () => generateHpKeypair()).sort((a, b) =>
+    a.publicKeyHex.localeCompare(b.publicKeyHex)
+  );
+  const unl = validators.map((v) => v.publicKeyHex);
+  const phase2Chains = ["xrpl", "litecoin", "dogecoin", "algorand", "solana", "zcash"];
+  const verifiedChains = {
+    xrpl: { verified: true, network: "mainnet", ledgerIndex: 109000000, ledgerHash: "AA".repeat(32) },
+    litecoin: { verified: true, network: "mainnet", height: 3230854, bestHash: "bb".repeat(32), powValid: true },
+    dogecoin: { verified: true, network: "mainnet", height: 6500672, bestHash: "cc".repeat(32), powValid: true, auxPowValid: true },
+    algorand: { verified: true, network: "mainnet", round: 52000000, blockHash: "dd".repeat(32), latestStateProofRound: 51999744 },
+    solana: { verified: true, network: "mainnet-beta", slot: 482141504, blockHeight: 460144015, epoch: 1116, blockHash: "So1anaHash111" },
+    zcash: { verified: true, network: "mainnet", height: 3682307, blockHash: "ee".repeat(32), finalSaplingRoot: "ff".repeat(32), powValid: true },
+  };
+
+  const atts = validators.slice(0, 4).map((kp) => {
+    const attestation = { nodePubkey: kp.publicKeyHex, lclSeqNo: 50, timestamp: 1797410000000, chains: verifiedChains };
+    return { attestation, signature: signWithHpKey(canonicalJson(attestation), kp.privateKeyHex) };
+  });
+  const q = evaluateQuorumAttestations(atts, unl, { chains: phase2Chains, thresholdPct: 80 });
+  assert.equal(q.quorumReached, true);
+  assert.equal(q.quorumChainsVerified, 6);
+
+  // Evaluate Phase 2 router app (configure_phase2_vaults -> execute_xrpl_algorand_settlement -> replay rejection)
+  const app = require("../examples/phase2-multichain-expansion/app.cjs");
+  const msig = settlement.deriveAlgorandMultisigAddress(unl, 4, 1);
+  const xrplVault = settlement.hpPubkeyToXrplAddress(generateHpKeypair().publicKeyHex);
+  const xrplDest = settlement.hpPubkeyToXrplAddress(generateHpKeypair().publicKeyHex);
+  const algoDest = settlement.hpPubkeyToAlgorandAddress(generateHpKeypair().publicKeyHex);
+  const ghB64 = crypto.createHash("sha256").update("testnet-v1.0").digest("base64");
+
+  const runAction = (state, action, params, nonce) => {
+    const callHash = sha256Hex(canonicalJson({ appName: app.name, action, nonce, params }));
+    const shares = validators.slice(0, 4).map((kp) => ({
+      nodePubkey: kp.publicKeyHex,
+      callHash,
+      verifiedChains,
+      signature: signWithHpKey(canonicalJson({ callHash, nodePubkey: kp.publicKeyHex, verifiedChains }), kp.privateKeyHex),
+    }));
+    return evaluateAppCall({
+      app,
+      appState: state,
+      action,
+      params,
+      nonce,
+      peerAppSignatures: shares,
+      unlPubkeys: unl,
+      supportedChains: phase2Chains,
+      thresholdPct: 80,
+      lclSeqNo: 51,
+      lclHash: "lcl51",
+      timestamp: 1797410001000,
+    });
+  };
+
+  const cfgRes = runAction(
+    app.initialState,
+    "configure_phase2_vaults",
+    {
+      xrplVaultAddress: xrplVault,
+      xrplNextSequence: 10,
+      algorandMultisigAddress: msig.address,
+      algorandValidatorPubkeys: unl,
+      algorandThreshold: 4,
+      algorandGenesisId: "testnet-v1.0",
+      algorandGenesisHashBase64: ghB64,
+    },
+    "n-cfg"
+  );
+  assert.equal(cfgRes.ok, true);
+
+  const settleRes = runAction(
+    cfgRes.nextState,
+    "execute_xrpl_algorand_settlement",
+    {
+      triggerId: "ltc-doge-zcash-trigger-1",
+      requiredChains: phase2Chains,
+      xrplDestination: xrplDest,
+      xrplAmountDrops: "1000000",
+      algorandDestination: algoDest,
+      algorandAmountMicroAlgos: "100000",
+    },
+    "n-settle-1"
+  );
+  assert.equal(settleRes.ok, true);
+  assert.equal(settleRes.certificate.result.settlementPayloads.length, 2);
+  assert.equal(settleRes.certificate.result.settlementPayloads[0].chain, "xrpl");
+  assert.equal(settleRes.certificate.result.settlementPayloads[1].chain, "algorand");
+
+  // Replaying same triggerId MUST fail deterministically
+  const replayRes = runAction(
+    settleRes.nextState,
+    "execute_xrpl_algorand_settlement",
+    {
+      triggerId: "ltc-doge-zcash-trigger-1",
+      requiredChains: phase2Chains,
+      xrplDestination: xrplDest,
+      xrplAmountDrops: "1000000",
+      algorandDestination: algoDest,
+      algorandAmountMicroAlgos: "100000",
+    },
+    "n-settle-2"
+  );
+  assert.equal(replayRes.ok, false);
+  assert.equal(replayRes.error, "replay_detected_trigger_already_settled");
+});

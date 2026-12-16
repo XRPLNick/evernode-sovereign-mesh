@@ -25,9 +25,22 @@ import HotPocket from "hotpocket-js-client";
 import {
   DEFAULT_BEACON_RPCS,
   DEFAULT_EXECUTION_RPC,
+  DEFAULT_EXECUTION_RPCS,
   buildHeliosDaemonSpec,
   resolveVerifiedEthereumCheckpoint,
+  selectHealthyExecutionRpc,
 } from "../adapters/ethereum.mjs";
+import {
+  buildAlgodDaemonSpec,
+  buildBitcoindDaemonSpec,
+  buildDogecoindDaemonSpec,
+  buildLitecoindDaemonSpec,
+  buildMidnightNodeSpec,
+  buildRippledDaemonSpec,
+  buildStellarCoreWatcherSpec,
+  buildXahaudDaemonSpec,
+  maybeLoadBitcoinAssumeUtxo,
+} from "./daemons.mjs";
 import {
   DEFAULT_MESH_CONFIG,
   compactLocalChains,
@@ -46,10 +59,12 @@ import {
 import { readCgroupMetrics } from "./cgroup-telemetry.mjs";
 import { RotatingLogWriter } from "./log-rotator.mjs";
 import {
+  createBitcoinRpcCaller,
   fetchLocalBitcoinCandidate,
   fetchLocalBitcoinTxStatus,
   runSelectedChainVerifiers,
   verifyBitcoinTxInclusion,
+  verifyUtxoChainTxInclusion,
 } from "./verifiers.mjs";
 
 const require = createRequire(import.meta.url);
@@ -109,7 +124,16 @@ function findExternalHpcorePid() {
 
 const BITCOIN_RPC_PORT = Number(process.env.BITCOIN_RPC_PORT || 38332);
 const HELIOS_RPC_PORT = Number(process.env.HELIOS_RPC_PORT || 18545);
-const ETHEREUM_EXECUTION_RPC = String(process.env.ETHEREUM_EXECUTION_RPC || DEFAULT_EXECUTION_RPC).trim();
+const STELLAR_CORE_HTTP_PORT = Number(process.env.STELLAR_CORE_HTTP_PORT || 11626);
+const XAHAUD_RPC_PORT = Number(process.env.XAHAUD_RPC_PORT || 16005);
+const MIDNIGHT_NODE_RPC_PORT = Number(process.env.MIDNIGHT_NODE_RPC_PORT || 19944);
+const RIPPLED_RPC_PORT = Number(process.env.RIPPLED_RPC_PORT || 15005);
+const LITECOIN_RPC_PORT = Number(process.env.LITECOIN_RPC_PORT || 19332);
+const DOGECOIN_RPC_PORT = Number(process.env.DOGECOIN_RPC_PORT || 22555);
+const ALGOD_RPC_PORT = Number(process.env.ALGOD_RPC_PORT || 18080);
+const ETHEREUM_EXECUTION_RPCS = process.env.ETHEREUM_EXECUTION_RPC
+  ? process.env.ETHEREUM_EXECUTION_RPC.split(",").map((s) => s.trim()).filter(Boolean)
+  : DEFAULT_EXECUTION_RPCS;
 const ETHEREUM_BEACON_RPCS = process.env.ETHEREUM_CONSENSUS_RPC
   ? process.env.ETHEREUM_CONSENSUS_RPC.split(",").map((s) => s.trim()).filter(Boolean)
   : DEFAULT_BEACON_RPCS;
@@ -610,6 +634,9 @@ async function main() {
       8088
   );
   const btcRpcPass = getOrCreateSecret("bitcoin_rpc_pass");
+  const ltcRpcPass = getOrCreateSecret("litecoin_rpc_pass");
+  const dogeRpcPass = getOrCreateSecret("dogecoin_rpc_pass");
+  const algodToken = getOrCreateSecret("algod_api_token");
   const bootTime = Date.now();
   let shuttingDown = false;
 
@@ -636,7 +663,7 @@ async function main() {
   let validatorPaused = false;
   const lifecycleNonces = new Set();
 
-  // 1. Selective Bitcoin Core v28.1 P2P validating node (ONLY started when "bitcoin" in meshConfig.chains)
+  // 1. Selective Bitcoin Core v28.1 P2P validating node (Signet, Testnet4, or Mainnet pruned + AssumeUTXO)
   const bitcoindProc = new ManagedProcess("bitcoind", () => {
     if (!meshConfig.chains.includes("bitcoin")) return null;
     const bitcoindBin = resolveMeshBinary("bitcoind");
@@ -644,44 +671,22 @@ async function main() {
       log("warn", "bitcoind binary not found; skipping local bitcoind");
       return null;
     }
-    const btcNet = getBitcoinNetwork();
-    const args = [
-      `-datadir=${BITCOIN_DATA_DIR}`,
-      "-prune=550",
-      "-dbcache=512",
-      "-par=2",
-      "-maxconnections=8",
-      "-server=1",
-      "-listen=0",
-      "-txindex=0",
-      "-disablewallet=1",
-      "-nodebuglogfile=1",
-      `-rpcbind=127.0.0.1`,
-      `-rpcallowip=127.0.0.1`,
-      `-rpcport=${BITCOIN_RPC_PORT}`,
-      "-rpcuser=mesh",
-      `-rpcpassword=${btcRpcPass}`,
-      "-printtoconsole=1",
-    ];
-    if (!getBitcoinAssumeValid()) {
-      args.push("-assumevalid=0");
-    }
-    if (btcNet === "signet") args.unshift("-signet");
-    else if (btcNet === "testnet4") args.unshift("-testnet4");
-    else if (btcNet === "testnet") args.unshift("-testnet");
-    return {
-      cmd: bitcoindBin,
-      args,
-      cwd: BITCOIN_DATA_DIR,
-      env: { PATH: process.env.PATH, HOME: MESH_DIR },
-      nicePriority: 15,
-    };
+    return buildBitcoindDaemonSpec({
+      binPath: bitcoindBin,
+      dataDir: BITCOIN_DATA_DIR,
+      rpcPort: BITCOIN_RPC_PORT,
+      rpcPass: btcRpcPass,
+      network: getBitcoinNetwork(),
+      assumeValid: getBitcoinAssumeValid(),
+    });
   });
 
-  // 2. Selective Ethereum Helios v0.12.2 Rust BLS12-381 Light Client (ONLY started when "ethereum" in meshConfig.chains)
+  // 2. Selective Ethereum Helios v0.12.2 Rust BLS12-381 Light Client with automatic Execution RPC failover
   let heliosCheckpointMeta = null;
   let heliosBootstrapping = false;
   let heliosRetryTimer = null;
+  let activeEthereumExecutionRpc = ETHEREUM_EXECUTION_RPCS[0] || DEFAULT_EXECUTION_RPC;
+  let consecutiveHeliosFailures = 0;
 
   const heliosProc = new ManagedProcess("helios", () => {
     if (!meshConfig.chains.includes("ethereum")) return null;
@@ -697,27 +702,38 @@ async function main() {
         rpcPort: HELIOS_RPC_PORT,
         dataDir: HELIOS_DATA_DIR,
         consensusRpc: heliosCheckpointMeta.consensusRpc || ETHEREUM_BEACON_RPCS[0],
-        executionRpc: ETHEREUM_EXECUTION_RPC,
+        executionRpc: activeEthereumExecutionRpc,
         checkpoint: heliosCheckpointMeta.checkpoint,
       }),
       nicePriority: 5,
     };
   });
 
-  async function ensureHeliosRunning() {
+  async function ensureHeliosRunning({ rotateExecutionRpc = false } = {}) {
     if (shuttingDown || !meshConfig.chains.includes("ethereum")) return;
-    if (heliosProc.summary().running || heliosBootstrapping) return;
+    if (!rotateExecutionRpc && (heliosProc.summary().running || heliosBootstrapping)) return;
     heliosBootstrapping = true;
     try {
-      heliosCheckpointMeta = await resolveVerifiedEthereumCheckpoint({
-        dataDir: HELIOS_DATA_DIR,
-        beaconRpcs: ETHEREUM_BEACON_RPCS,
-        pinnedCheckpoint: process.env.ETHEREUM_CHECKPOINT || "",
-      });
+      const [cpMeta, execChoice] = await Promise.all([
+        resolveVerifiedEthereumCheckpoint({
+          dataDir: HELIOS_DATA_DIR,
+          beaconRpcs: ETHEREUM_BEACON_RPCS,
+          pinnedCheckpoint: process.env.ETHEREUM_CHECKPOINT || "",
+        }),
+        selectHealthyExecutionRpc({
+          executionRpcs: ETHEREUM_EXECUTION_RPCS,
+          excludeRpc: rotateExecutionRpc ? activeEthereumExecutionRpc : "",
+        }),
+      ]);
+      heliosCheckpointMeta = cpMeta;
+      activeEthereumExecutionRpc = execChoice.url || activeEthereumExecutionRpc;
       log(
         "info",
-        `Helios weak-subjectivity checkpoint ready (${heliosCheckpointMeta.source}, slot=${heliosCheckpointMeta.slot}, providers=${(heliosCheckpointMeta.verifiedProviders || []).join("+")})`
+        `Helios ready (${heliosCheckpointMeta.source}, slot=${heliosCheckpointMeta.slot}, execRpc=${activeEthereumExecutionRpc})`
       );
+      if (rotateExecutionRpc) {
+        await heliosProc.stop("SIGTERM", 5000);
+      }
       if (!shuttingDown && meshConfig.chains.includes("ethereum")) {
         heliosProc.start();
       }
@@ -732,6 +748,89 @@ async function main() {
       heliosBootstrapping = false;
     }
   }
+
+  // Optional Phase 1 & Phase 2 local L1 daemons (launched ONLY when chain is enabled AND binary is present)
+  const optionalDaemons = {
+    stellar: new ManagedProcess("stellar-core", () => {
+      if (!meshConfig.chains.includes("stellar") || meshConfig.chainOptions?.stellar?.localDaemon === false) return null;
+      const bin = resolveMeshBinary("stellar-core");
+      if (!bin) return null;
+      return buildStellarCoreWatcherSpec({
+        binPath: bin,
+        dataDir: path.join(MESH_DIR, "stellar"),
+        httpPort: STELLAR_CORE_HTTP_PORT,
+        network: meshConfig.chainOptions?.stellar?.network || "pubnet",
+      });
+    }),
+    xahau: new ManagedProcess("xahaud", () => {
+      if (!meshConfig.chains.includes("xahau") || meshConfig.chainOptions?.xahau?.localDaemon === false) return null;
+      const bin = resolveMeshBinary("xahaud");
+      if (!bin) return null;
+      return buildXahaudDaemonSpec({
+        binPath: bin,
+        dataDir: path.join(MESH_DIR, "xahau"),
+        rpcPort: XAHAUD_RPC_PORT,
+        network: meshConfig.chainOptions?.xahau?.network || "mainnet",
+      });
+    }),
+    midnight: new ManagedProcess("midnight-node", () => {
+      if (!meshConfig.chains.includes("midnight") || meshConfig.chainOptions?.midnight?.localDaemon === false) return null;
+      const bin = resolveMeshBinary("midnight-node");
+      if (!bin) return null;
+      return buildMidnightNodeSpec({
+        binPath: bin,
+        dataDir: path.join(MESH_DIR, "midnight"),
+        rpcPort: MIDNIGHT_NODE_RPC_PORT,
+        chain: meshConfig.chainOptions?.midnight?.network || "preview",
+      });
+    }),
+    xrpl: new ManagedProcess("rippled", () => {
+      if (!meshConfig.chains.includes("xrpl") || meshConfig.chainOptions?.xrpl?.localDaemon === false) return null;
+      const bin = resolveMeshBinary("rippled");
+      if (!bin) return null;
+      return buildRippledDaemonSpec({
+        binPath: bin,
+        dataDir: path.join(MESH_DIR, "xrpl"),
+        rpcPort: RIPPLED_RPC_PORT,
+        network: meshConfig.chainOptions?.xrpl?.network || "mainnet",
+      });
+    }),
+    litecoin: new ManagedProcess("litecoind", () => {
+      if (!meshConfig.chains.includes("litecoin") || meshConfig.chainOptions?.litecoin?.localDaemon === false) return null;
+      const bin = resolveMeshBinary("litecoind");
+      if (!bin) return null;
+      return buildLitecoindDaemonSpec({
+        binPath: bin,
+        dataDir: path.join(MESH_DIR, "litecoin"),
+        rpcPort: LITECOIN_RPC_PORT,
+        rpcPass: ltcRpcPass,
+        network: meshConfig.chainOptions?.litecoin?.network || "mainnet",
+      });
+    }),
+    dogecoin: new ManagedProcess("dogecoind", () => {
+      if (!meshConfig.chains.includes("dogecoin") || meshConfig.chainOptions?.dogecoin?.localDaemon === false) return null;
+      const bin = resolveMeshBinary("dogecoind");
+      if (!bin) return null;
+      return buildDogecoindDaemonSpec({
+        binPath: bin,
+        dataDir: path.join(MESH_DIR, "dogecoin"),
+        rpcPort: DOGECOIN_RPC_PORT,
+        rpcPass: dogeRpcPass,
+        network: meshConfig.chainOptions?.dogecoin?.network || "mainnet",
+      });
+    }),
+    algorand: new ManagedProcess("algod", () => {
+      if (!meshConfig.chains.includes("algorand") || meshConfig.chainOptions?.algorand?.localDaemon === false) return null;
+      const bin = resolveMeshBinary("algod");
+      if (!bin) return null;
+      return buildAlgodDaemonSpec({
+        binPath: bin,
+        dataDir: path.join(MESH_DIR, "algorand"),
+        rpcPort: ALGOD_RPC_PORT,
+        token: algodToken,
+      });
+    }),
+  };
 
   async function reconcileChainDaemons() {
     if (meshConfig.chains.includes("bitcoin")) {
@@ -748,6 +847,14 @@ async function main() {
         heliosRetryTimer = null;
       }
       await heliosProc.stop("SIGTERM", 8000);
+    }
+
+    for (const [chainId, proc] of Object.entries(optionalDaemons)) {
+      if (meshConfig.chains.includes(chainId)) {
+        proc.start();
+      } else {
+        await proc.stop("SIGTERM", 8000);
+      }
     }
   }
 
@@ -802,6 +909,8 @@ async function main() {
 
   // 4. Periodic selective multi-chain cryptographic verifier loop
   const mithrilCache = { lastResult: null, lastCheckedAt: 0 };
+  const zcashCache = { lastResult: null, lastCheckedAt: 0 };
+  let assumeUtxoAttempted = false;
   let latestLocalChains = readJsonSafe(LOCAL_CHAINS_FILE, {
     updatedAt: null,
     enabledChains: meshConfig.chains.slice(),
@@ -817,6 +926,27 @@ async function main() {
     verifying = true;
     try {
       const enabled = meshConfig.chains.slice();
+
+      // If operator staged a Bitcoin Mainnet AssumeUTXO snapshot, verify SHA-256 & loadtxoutset once bitcoind RPC is live
+      const assumeUtxoPath =
+        process.env.BITCOIN_ASSUMEUTXO_PATH || meshConfig?.chainOptions?.bitcoin?.assumeUtxoSnapshotPath || "";
+      if (!assumeUtxoAttempted && assumeUtxoPath && enabled.includes("bitcoin")) {
+        try {
+          const rpcCall = createBitcoinRpcCaller({ rpcPort: BITCOIN_RPC_PORT, rpcUser: "mesh", rpcPass: btcRpcPass });
+          const res = await maybeLoadBitcoinAssumeUtxo({
+            rpcCall,
+            snapshotPath: assumeUtxoPath,
+            expectedSha256:
+              process.env.BITCOIN_ASSUMEUTXO_SHA256 || meshConfig?.chainOptions?.bitcoin?.assumeUtxoExpectedSha256 || "",
+            markerDir: BITCOIN_DATA_DIR,
+            log,
+          });
+          if (res.loaded || res.alreadyLoaded) assumeUtxoAttempted = true;
+        } catch (err) {
+          log("warn", `AssumeUTXO check deferred/failed: ${err.message}`);
+        }
+      }
+
       const result = await runSelectedChainVerifiers(enabled, {
         bitcoin: {
           rpcPort: BITCOIN_RPC_PORT,
@@ -836,8 +966,62 @@ async function main() {
           dataDir: MITHRIL_DATA_DIR,
           cache: mithrilCache,
           refreshIntervalMs: 180000,
+          localRelaySocketPath: path.join(MESH_DIR, "cardano", "node.socket"),
+        },
+        stellar: {
+          localHttpPort: STELLAR_CORE_HTTP_PORT,
+          requireLocalDaemon: Boolean(meshConfig?.chainOptions?.stellar?.requireLocalDaemon),
+        },
+        midnight: {
+          localRpcPort: MIDNIGHT_NODE_RPC_PORT,
+          requireLocalDaemon: Boolean(meshConfig?.chainOptions?.midnight?.requireLocalDaemon),
+        },
+        xahau: {
+          localRpcPort: XAHAUD_RPC_PORT,
+          requireLocalDaemon: Boolean(meshConfig?.chainOptions?.xahau?.requireLocalDaemon),
+        },
+        xrpl: {
+          localRpcPort: RIPPLED_RPC_PORT,
+          requireLocalDaemon: Boolean(meshConfig?.chainOptions?.xrpl?.requireLocalDaemon),
+        },
+        litecoin: {
+          rpcPort: LITECOIN_RPC_PORT,
+          rpcUser: "mesh",
+          rpcPass: ltcRpcPass,
+          dataDir: path.join(MESH_DIR, "litecoin"),
+          requireLocalDaemon: Boolean(meshConfig?.chainOptions?.litecoin?.requireLocalDaemon),
+        },
+        dogecoin: {
+          rpcPort: DOGECOIN_RPC_PORT,
+          rpcUser: "mesh",
+          rpcPass: dogeRpcPass,
+          dataDir: path.join(MESH_DIR, "dogecoin"),
+          requireLocalDaemon: Boolean(meshConfig?.chainOptions?.dogecoin?.requireLocalDaemon),
+        },
+        algorand: {
+          localRpcPort: ALGOD_RPC_PORT,
+          localToken: algodToken,
+          requireLocalDaemon: Boolean(meshConfig?.chainOptions?.algorand?.requireLocalDaemon),
+        },
+        zcash: {
+          cache: zcashCache,
+          refreshIntervalMs: 120000,
         },
       });
+
+      // Automatic Ethereum Helios Execution-RPC rotation on 3 consecutive verification failures
+      if (enabled.includes("ethereum")) {
+        if (result.chains?.ethereum?.verified) {
+          consecutiveHeliosFailures = 0;
+        } else {
+          consecutiveHeliosFailures += 1;
+          if (consecutiveHeliosFailures >= 3 && heliosProc.summary().running) {
+            consecutiveHeliosFailures = 0;
+            log("warn", "Helios failed 3 consecutive ticks; rotating Ethereum Execution RPC...");
+            ensureHeliosRunning({ rotateExecutionRpc: true });
+          }
+        }
+      }
       // Prevent 1-tick transient external RPC hiccups (non-Bitcoin) from flickering verified state during IBD/WAN jitter
       const nowMs = Date.now();
       for (const c of enabled) {
@@ -967,11 +1151,17 @@ async function main() {
     const diskQuotaBytes = quotaKb > 0 ? (quotaKb < 10_000_000_000 ? quotaKb * 1024 : quotaKb) : 0;
     const nodePublicKey = String(hpCfg?.node?.public_key || "").toLowerCase();
     let validatorXahauAddress = null;
+    let validatorXrplAddress = null;
     let validatorStellarAddress = null;
+    let validatorAlgorandAddress = null;
+    let validatorSolanaAddress = null;
     if (nodePublicKey.length >= 64) {
       try {
         validatorXahauAddress = settlement.hpPubkeyToXahauAddress(nodePublicKey);
+        validatorXrplAddress = validatorXahauAddress;
         validatorStellarAddress = settlement.hpPubkeyToStellarAddress(nodePublicKey);
+        validatorAlgorandAddress = settlement.hpPubkeyToAlgorandAddress?.(nodePublicKey) || null;
+        validatorSolanaAddress = settlement.hpPubkeyToSolanaAddress?.(nodePublicKey) || null;
       } catch {
         // ignore
       }
@@ -983,12 +1173,15 @@ async function main() {
 
     return {
       service: "evernode-sovereign-mesh",
-      version: "2.2.0",
+      version: "3.0.0",
       externalHpcore: EXTERNAL_HPCORE,
       nodeLabel: NODE_LABEL,
       nodePublicKey,
       validatorXahauAddress,
+      validatorXrplAddress,
       validatorStellarAddress,
+      validatorAlgorandAddress,
+      validatorSolanaAddress,
       contractId: String(hpCfg?.contract?.id || ""),
       customDomain: sashiVars.CUSTOM_DOMAIN_ADDRESS || null,
       clusterReady,
@@ -1082,24 +1275,32 @@ async function main() {
   async function verifyLocalSourceTx(sourceTx) {
     if (!sourceTx || typeof sourceTx !== "object" || !sourceTx.txid) return null;
     const chain = String(sourceTx.chain || "").trim().toLowerCase();
-    if (chain === "bitcoin") {
-      const res = await verifyBitcoinTxInclusion({
-        rpcPort: BITCOIN_RPC_PORT,
+    if (chain === "bitcoin" || chain === "litecoin" || chain === "dogecoin") {
+      const rpcPort =
+        chain === "litecoin" ? LITECOIN_RPC_PORT : chain === "dogecoin" ? DOGECOIN_RPC_PORT : BITCOIN_RPC_PORT;
+      const rpcPass = chain === "litecoin" ? ltcRpcPass : chain === "dogecoin" ? dogeRpcPass : btcRpcPass;
+      const network =
+        chain === "bitcoin"
+          ? getBitcoinNetwork()
+          : String(meshConfig?.chainOptions?.[chain]?.network || "mainnet");
+      const res = await verifyUtxoChainTxInclusion({
+        chain,
+        rpcPort,
         rpcUser: "mesh",
-        rpcPass: btcRpcPass,
-        network: getBitcoinNetwork(),
+        rpcPass,
+        network,
         txid: sourceTx.txid,
         blockHash: sourceTx.blockHash,
         minConfirmations: Number(sourceTx.minConfirmations || 1),
-        requireFullSync: getBitcoinRequireFullSync(),
+        requireFullSync: chain === "bitcoin" ? getBitcoinRequireFullSync() : true,
       });
       if (!res.verified) {
-        return { verified: false, chain: "bitcoin", error: res.error || "tx_unverified" };
+        return { verified: false, chain, error: res.error || "tx_unverified" };
       }
       // Return deterministic fields only (omit live `confirmations` integer so all WAN peers agree identically)
       return {
         verified: true,
-        chain: "bitcoin",
+        chain,
         network: res.network,
         txid: res.txid,
         blockHash: res.blockHash,
@@ -1811,6 +2012,7 @@ async function main() {
     await hpcoreProc.stop("SIGINT", 8000);
     await heliosProc.stop("SIGTERM", 8000);
     await bitcoindProc.stop("SIGTERM", 12000);
+    await Promise.all(Object.values(optionalDaemons).map((p) => p.stop("SIGTERM", 8000)));
     process.exit(0);
   };
   process.on("SIGINT", () => shutdown("SIGINT"));

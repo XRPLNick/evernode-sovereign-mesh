@@ -1,4 +1,4 @@
-# Evernode Sovereign Mesh v2.2
+# Evernode Sovereign Mesh v3.0
 
 > **Live 5-Host Evernode Mainnet Dual-Chain Proof Verified:** [`PROOF_5HOST_MAINNET.md`](./PROOF_5HOST_MAINNET.md) · [`BENCHMARKS_5HOST_MAINNET.md`](./BENCHMARKS_5HOST_MAINNET.md)  
 > One live Bitcoin Signet P2P transaction (block `#335,408`, verified locally across `100%`-synced `-assumevalid=0` `bitcoind` nodes) atomically triggered **native `4-of-5` MultiSig settlements on BOTH Xahau Testnet (`tesSUCCESS`) and Stellar Testnet (`successful: true`)** across 5 BGP-ASN-diverse Evernode Mainnet hosts while surviving a real 1-host outage (`4/5 = 80%`) and enforcing `80%` safety halt (`3/5 = 60% < 80%`) + double-layer replay protection.
@@ -24,16 +24,22 @@ Choose your blockchains, validator count, BFT consensus threshold, host security
 
 ---
 
-## Built-In Pluggable Chain Adapters (6 Chains)
+## Built-In Pluggable Chain Adapters (12 Chains: Phase 1 Core + Phase 2 Expansion)
 
-| Adapter ID | Local Verification Engine Inside Every Validator | Local Daemon? |
-| :--- | :--- | :--- |
-| **`ethereum`** *(NEW)* | Upstream **`a16z/helios` v0.12.2** Rust light client (SHA-256 verified) verifying **Beacon Chain BLS12-381 Sync Committee** ($\ge 342/512$ validators) + **`eth_getProof` Merkle-Patricia Trie (MPT)** account verification on Ethereum Mainnet with dual-Beacon weak-subjectivity checkpoint cross-verification | `helios` (`127.0.0.1:18545`) |
-| **`bitcoin`** | Upstream **Bitcoin Core `bitcoind` v28.1** (`-prune=550`, Signet or Mainnet) P2P node + local 80-byte raw block header double-SHA256 & compact `nBits` PoW verification | `bitcoind` (`127.0.0.1:38332`) |
-| **`cardano`** | Upstream **IOG `mithril-client` v0.13.9** statically linked binary verifying live Cardano Mainnet SPO STM certificate chains to `GENESIS_VERIFICATION_KEY` | CLI on demand |
-| **`stellar`** | Multi-validator Horizon cross-check + local **SHA-256 recomputation over raw binary XDR `LedgerHeader`** | Stateless |
-| **`midnight`** | Multi-endpoint Substrate finalized header verification + local **SCALE encoding & RFC-7693 `Blake2b-256` verification** of `finalizedHash` & `stateRoot` | Stateless |
-| **`xahau`** | Independent Mainnet Xahau peers validated UNL ledger quorum check | Stateless |
+| Adapter ID | Phase | Local Cryptographic Verification Engine Inside Every Validator | Local Daemon / P2P Mode |
+| :--- | :-: | :--- | :--- |
+| **`bitcoin`** | P1 | Upstream **Bitcoin Core `bitcoind` v28.1** (`-prune=550`, Signet/Testnet4/**Mainnet** + **`AssumeUTXO` `loadtxoutset`**) + 80-byte raw header double-SHA256 & `nBits` PoW + `gettxoutproof` | `bitcoind` (`127.0.0.1:38332`) |
+| **`ethereum`** | P1 | Baseline `x86-64` **`a16z/helios` v0.12.2** Rust light client (no AVX2 `SIGILL`) verifying **Beacon BLS12-381 Sync Committee** + **`eth_getProof` MPT** + **automatic multi-Execution-RPC failover** | `helios` (`127.0.0.1:18545`) |
+| **`cardano`** | P1 | Upstream **IOG `mithril-client` v0.13.9** SPO STM Genesis-VK verification + direct Ouroboros P2P relay probe (`cardano-node` relay supported strictly on `--mode pinned` `>=16 GB / >=200 GB` hosts) | `mithril-client` / pinned `cardano-node` |
+| **`stellar`** | P1 | **Local-First `stellar-core` SQLite SCP watcher** (`127.0.0.1:11626`, `CATCHUP_RECENT=0`) + multi-validator raw binary XDR `LedgerHeader` SHA-256 fallback + native `M-of-N` XDR MultiSig | `stellar-core` or XDR quorum |
+| **`midnight`** | P1 | **Local-First pruned `midnight-node`** (`--state-pruning 256`, `127.0.0.1:19944`) + local **SCALE encoding & RFC-7693 `Blake2b-256`** verification of `finalizedHash` & `stateRoot` | `midnight-node` or SCALE quorum |
+| **`xahau`** | P1 | **Local-First `xahaud`** (`online_delete=256`, `127.0.0.1:16005`) + multi-peer UNL validated ledger quorum + native `M-of-N` `SignerListSet` (`asfDisableMaster`) MultiSign | `xahaud` or UNL quorum |
+| **`xrpl`** | **P2 #1** | **Local-First `rippled`** (`online_delete=256`, `127.0.0.1:15005`) + XRPL Foundation/Ripple UNL validated ledger quorum + **native `M-of-N` XRPL MultiSign (`SignerListSet` + `asfDisableMaster`)** | `rippled` or UNL quorum |
+| **`litecoin`** | **P2 #2** | **Local-First `litecoind` (`-prune=550`)** OR **zero-HTTP direct raw TCP P2P `getheaders` (`port 9333`)** + local **`scrypt(N=1024, r=1, p=1)` PoW** verification | `litecoind` or Direct TCP P2P |
+| **`dogecoin`** | **P2 #3** | **Local-First `dogecoind` (`-prune=2200`)** OR **zero-HTTP direct raw TCP P2P `getheaders` (`port 22556`)** + full **`CAuxPow` merged-mining coinbase Merkle + parent `scrypt` PoW** verification | `dogecoind` or Direct TCP P2P |
+| **`algorand`** | **P2 #4** | **Local-First `algod` Fast-Catchup** (`127.0.0.1:18080`) + multi-node round/State-Proof anchor + **native `M-of-N` Ed25519 `MultisigAddr` & canonical MsgPack `msig` settlement** | `algod` or Multi-Node quorum |
+| **`solana`** | **P2 #5** | Multi-provider `commitment: "finalized"` (`>=2/3` supermajority rooted) slot & `blockhash` quorum + raw Ed25519 Base58 validator keys (hardware guardrail blocks full `agave` validator in containers) | Finalized light quorum |
+| **`zcash`** | **P2 #6** | Pure zero-dependency **1,487-byte Equihash `(n=200, k=9)` Wagner binary-tree `ZcashPoW` Blake2b collision proof** + compact `nBits` PoW + `finalSaplingRoot` shielded commitment root | Local `zebrad` (pinned) or Equihash header |
 
 ---
 
@@ -101,6 +107,7 @@ node cli/sovereign-mesh.mjs deploy \
 - [`mesh.json`](./mesh.json) & [`examples/flagship-6chain/`](./examples/flagship-6chain/) — **Flagship 6-Chain Sovereign Mesh** (`bitcoin`, `ethereum`, `cardano`, `stellar`, `midnight`, `xahau`) + `sovereign-multichain-treasury-guard` custom BFT app.
 - [`examples/btc-xahau-stellar-bridge/`](./examples/btc-xahau-stellar-bridge/) — **5-Validator (`80%` = `4-of-5`) Bitcoin Signet $\rightarrow$ Native Xahau Testnet + Stellar Testnet Dual-Settlement App**: full Bitcoin sync (`-assumevalid=0`), 78-byte `SMESH1` `OP_RETURN` trigger, non-custodial `4-of-5` native multisig vaults (`asfDisableMaster` / `masterWeight=0`), double-layer replay protection, BGP ASN diversity checks, and automated host failure/recovery drills (`sovereign-mesh prove`).
 - [`examples/flagship-5chain/mesh.json`](./examples/flagship-5chain/mesh.json) — Preserved v1.0 5-chain flagship manifest.
+- [`examples/phase2-multichain-expansion/`](./examples/phase2-multichain-expansion/) — **Phase 2 6-Chain Expansion Router** (`xrpl`, `litecoin`, `dogecoin`, `algorand`, `solana`, `zcash`) emitting deterministic native `4-of-5` MultiSig settlements on BOTH **XRP Ledger** and **Algorand** using the exact same validator Ed25519 keys.
 - [`examples/eth-midnight-guard/`](./examples/eth-midnight-guard/) — Lightweight 3-chain starter (`ethereum`, `midnight`, `xahau`) showing selective daemon startup (omits `bitcoind` and `mithril-client` automatically) and custom Helios + Midnight circuit-breaker logic in ~60 lines of JS.
 
 ### Reproduce the 5-Node `80%` Dual-Chain Proof End-to-End (Zero Docker Hub, Zero Signet Faucet)

@@ -1,0 +1,42 @@
+{
+  "name": "phase2-multichain-expansion",
+  "version": "3.0.0",
+  "chains": [
+    "xrpl",
+    "litecoin",
+    "dogecoin",
+    "algorand",
+    "solana",
+    "zcash"
+  ],
+  "validators": 5,
+  "consensus": {
+    "threshold": 80,
+    "roundtimeMs": 4000
+  },
+  "chainOptions": {
+    "xrpl": { "localDaemon": false },
+    "litecoin": { "localDaemon": false },
+    "dogecoin": { "localDaemon": false },
+    "algorand": { "localDaemon": false },
+    "solana": { "mode": "vote-quorum" },
+    "zcash": { "mode": "equihash-header" }
+  },
+  "deployment": {
+    "mode": "public",
+    "pinnedHosts": [],
+    "minRamMb": 2048,
+    "minDiskMb": 8000,
+    "minReputation": 100,
+    "maxFeeEvr": 0.05,
+    "distinctIpPreferred": true,
+    "distinctIpRequired": true,
+    "distinctSubnet16Required": true,
+    "distinctRootDomainRequired": true,
+    "distinctAsnRequired": true,
+    "bitcoinNetwork": "signet"
+  },
+  "app": {
+    "entry": "./examples/phase2-multichain-expansion/app.cjs"
+  }
+}

@@ -20,6 +20,7 @@ import { fileURLToPath } from "node:url";
 import { canonicalJson, generateHpKeypair, signWithHpKey } from "../container/crypto-primitives.mjs";
 import {
   BUILTIN_CHAIN_IDS,
+  computeRecommendedHostResources,
   defineMeshApp,
   getChainSpec,
   validateMeshConfig,
@@ -150,6 +151,11 @@ function cmdInit(positionals, flags) {
   const threshold = Number(flags.threshold || 66);
   const roundtimeMs = Number(flags.roundtime || 2000);
 
+  const est = computeRecommendedHostResources({
+    chains,
+    deployment: { bitcoinNetwork: String(flags["bitcoin-network"] || "signet").toLowerCase() },
+  });
+
   const manifest = {
     name: slug,
     version: "1.0.0",
@@ -162,13 +168,13 @@ function cmdInit(positionals, flags) {
     deployment: {
       mode,
       pinnedHosts,
-      minRamMb: chains.includes("bitcoin") ? 2048 : 1536,
-      minDiskMb: chains.includes("bitcoin") ? 12000 : 8000,
+      minRamMb: Math.max(1536, est.recommendedRamMb),
+      minDiskMb: Math.max(8000, est.recommendedDiskMb),
       minReputation: 100,
       maxFeeEvr: 0.05,
       distinctIpPreferred: true,
       distinctIpRequired: false,
-      bitcoinNetwork: "signet",
+      bitcoinNetwork: String(flags["bitcoin-network"] || "signet").toLowerCase(),
     },
     app: {
       entry: "./app.cjs",
@@ -285,6 +291,11 @@ function cmdValidate(flags) {
   );
   console.log(`  Custom App:  ${appObj.name} v${appObj.version} (${appPath})`);
   console.log(`  App Actions: ${Object.keys(appObj.actions).sort().join(", ")}`);
+  if (res.resourceEstimate) {
+    console.log(
+      `  Host Budget: recommended >= ${res.resourceEstimate.recommendedRamMb} MB RAM, >= ${res.resourceEstimate.recommendedDiskMb} MB Disk (configured: ${res.config.deployment.minRamMb} MB RAM / ${res.config.deployment.minDiskMb} MB Disk)`
+    );
+  }
   console.log(`  Enabled Chains (${res.config.chains.length}):`);
   for (const id of res.config.chains) {
     const spec = getChainSpec(id);

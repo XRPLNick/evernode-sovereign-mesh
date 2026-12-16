@@ -24,11 +24,14 @@ const cliRequire = createRequire(path.resolve(__dirname, "../../cli/package.json
 const {
   STELLAR_TESTNET_PASSPHRASE,
   XAHAU_TESTNET_NETWORK_ID,
+  assembleSignedAlgorandMultisigBlob,
   assembleSignedStellarEnvelopeXdr,
   assembleSignedXahauMultisignBlob,
+  assembleSignedXrplMultisignBlob,
   buildStellarVaultSetupTx,
   buildXahauMultisignSigningPayload,
   generateStellarKeypair,
+  hpPubkeyToAlgorandAddress,
   hpPubkeyToRaw32,
   hpPubkeyToStellarAddress,
   hpPubkeyToXahauAddress,
@@ -282,6 +285,182 @@ export async function provisionStellarMultisigVault({
 }
 
 /**
+ * Provision a live non-custodial M-of-N SignerList vault on XRPL Testnet and permanently disable its master key.
+ */
+export async function provisionXrplMultisigVault({
+  validatorHpPubkeys,
+  quorum = 4,
+  rpcUrl = "https://s.altnet.rippletest.net:51234",
+  faucetUrl = "https://faucet.altnet.rippletest.net/accounts",
+} = {}) {
+  if (!Array.isArray(validatorHpPubkeys) || validatorHpPubkeys.length < quorum) {
+    throw new Error(`Need at least ${quorum} validator public keys for XRPL SignerListSet`);
+  }
+
+  const faucetRes = await fetchJson(
+    faucetUrl,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    },
+    25000
+  );
+  const vaultAddress = faucetRes.data?.account?.address || faucetRes.data?.address;
+  const vaultSecret = faucetRes.data?.seed || faucetRes.data?.account?.secret || faucetRes.data?.secret;
+  if (!faucetRes.ok || !vaultAddress || !vaultSecret) {
+    throw new Error(`XRPL Testnet faucet failed (HTTP ${faucetRes.status}): ${JSON.stringify(faucetRes.data)}`);
+  }
+
+  const { publicKey: recipPub } = crypto.generateKeyPairSync("ed25519");
+  const recipPub32 = recipPub.export({ format: "der", type: "spki" }).subarray(-32);
+  const recipientAddress = hpPubkeyToXahauAddress(`ed${recipPub32.toString("hex")}`);
+  const accData = await waitForXahauAccountFunded(rpcUrl, vaultAddress, 40000);
+
+  let seq = Number(accData.Sequence);
+  const validatorXrplAddresses = validatorHpPubkeys.map((pk) => hpPubkeyToXahauAddress(pk));
+
+  // 1. SignerListSet (note: NO NetworkID field on XRPL Testnet/Mainnet!)
+  const signerListTx = {
+    TransactionType: "SignerListSet",
+    Account: vaultAddress,
+    SignerQuorum: quorum,
+    SignerEntries: validatorXrplAddresses.map((addr) => ({
+      SignerEntry: { Account: addr, SignerWeight: 1 },
+    })),
+    Fee: "100",
+    Sequence: seq,
+  };
+  const slBlob = signSingleXahauTx(signerListTx, vaultSecret);
+  const slSubmit = await xahauRpc(rpcUrl, "submit", { tx_blob: slBlob });
+  const slHash = slSubmit?.tx_json?.hash;
+  if (!slHash || !["tesSUCCESS", "terQUEUED"].includes(slSubmit?.engine_result)) {
+    throw new Error(`XRPL SignerListSet rejected: ${JSON.stringify(slSubmit)}`);
+  }
+  const slVal = await waitForXahauValidatedTx(rpcUrl, slHash);
+  if (slVal.txResult !== "tesSUCCESS") {
+    throw new Error(`XRPL SignerListSet failed on ledger: ${slVal.txResult}`);
+  }
+  seq += 1;
+
+  // 2. Permanently disable vault master key (SetFlag: 4 = asfDisableMaster)
+  const disableMasterTx = {
+    TransactionType: "AccountSet",
+    Account: vaultAddress,
+    SetFlag: 4,
+    Fee: "100",
+    Sequence: seq,
+  };
+  const dmBlob = signSingleXahauTx(disableMasterTx, vaultSecret);
+  const dmSubmit = await xahauRpc(rpcUrl, "submit", { tx_blob: dmBlob });
+  const dmHash = dmSubmit?.tx_json?.hash;
+  if (!dmHash || !["tesSUCCESS", "terQUEUED"].includes(dmSubmit?.engine_result)) {
+    throw new Error(`XRPL AccountSet (asfDisableMaster) rejected: ${JSON.stringify(dmSubmit)}`);
+  }
+  const dmVal = await waitForXahauValidatedTx(rpcUrl, dmHash);
+  if (dmVal.txResult !== "tesSUCCESS") {
+    throw new Error(`XRPL AccountSet (asfDisableMaster) failed on ledger: ${dmVal.txResult}`);
+  }
+
+  // 3. Verify lsfDisableMaster (0x00100000) on validated XRPL Testnet ledger
+  const finalInfo = await xahauRpc(rpcUrl, "account_info", { account: vaultAddress, ledger_index: "validated" });
+  const masterDisabled = Boolean((Number(finalInfo?.account_data?.Flags || 0) & 0x00100000) !== 0);
+  if (!masterDisabled) {
+    throw new Error("Verification failed: XRPL vault lsfDisableMaster flag not set on ledger");
+  }
+
+  return {
+    vaultAddress,
+    recipientAddress,
+    nextSequence: Number(finalInfo.account_data.Sequence),
+    quorum,
+    masterDisabled: true,
+    validatorAddresses: validatorXrplAddresses,
+    signerListTxHash: slHash,
+    disableMasterTxHash: dmHash,
+    explorerVaultUrl: `https://testnet.xrpl.org/accounts/${vaultAddress}`,
+  };
+}
+
+/**
+ * Broadcast an assembled XRPL MultiSign tx_blob and wait for validated ledger confirmation.
+ */
+export async function submitAndVerifyXrplMultisign(
+  signedTxBlobHex,
+  rpcUrl = "https://s.altnet.rippletest.net:51234"
+) {
+  const sub = await xahauRpc(rpcUrl, "submit", { tx_blob: signedTxBlobHex });
+  const txHash = sub?.tx_json?.hash || "";
+  if (!["tesSUCCESS", "terQUEUED"].includes(sub?.engine_result)) {
+    return {
+      ok: false,
+      chain: "xrpl",
+      engineResult: sub?.engine_result || "unknown",
+      engineResultMessage: sub?.engine_result_message || "",
+      txHash,
+      raw: sub,
+    };
+  }
+  const val = await waitForXahauValidatedTx(rpcUrl, txHash);
+  return {
+    ok: val.txResult === "tesSUCCESS",
+    chain: "xrpl",
+    txHash,
+    ledgerIndex: val.ledgerIndex,
+    txResult: val.txResult,
+    explorerUrl: `https://testnet.xrpl.org/transactions/${txHash}`,
+  };
+}
+
+/**
+ * Broadcast an assembled Algorand MsgPack SignedTransaction (msig) to algod and wait for confirmation.
+ */
+export async function submitAndVerifyAlgorandMultisig(
+  signedMsgpackBufOrHex,
+  algodUrl = "https://testnet-api.algonode.cloud",
+  algodToken = ""
+) {
+  const rawBytes = Buffer.isBuffer(signedMsgpackBufOrHex)
+    ? signedMsgpackBufOrHex
+    : Buffer.from(String(signedMsgpackBufOrHex || ""), "hex");
+  const cleanUrl = String(algodUrl).replace(/\/+$/, "");
+  const headers = {
+    "Content-Type": "application/x-binary",
+    ...(algodToken ? { "X-Algo-API-Token": algodToken } : {}),
+  };
+  const sub = await fetchJson(
+    `${cleanUrl}/v2/transactions`,
+    { method: "POST", headers, body: rawBytes },
+    20000
+  );
+  const txId = sub.data?.txId || sub.data?.txid || "";
+  if (!sub.ok || !txId) {
+    return { ok: false, chain: "algorand", status: sub.status, raw: sub.data };
+  }
+  const deadline = Date.now() + 30000;
+  while (Date.now() < deadline) {
+    const p = await fetchJson(`${cleanUrl}/v2/transactions/pending/${encodeURIComponent(txId)}`, { headers }, 8000).catch(
+      () => null
+    );
+    const round = Number(p?.data?.["confirmed-round"] || 0);
+    if (round > 0) {
+      return {
+        ok: true,
+        chain: "algorand",
+        txHash: txId,
+        confirmedRound: round,
+        explorerUrl: `https://lora.algokit.io/testnet/transaction/${txId}`,
+      };
+    }
+    if (p?.data?.["pool-error"]) {
+      return { ok: false, chain: "algorand", txHash: txId, error: p.data["pool-error"] };
+    }
+    await sleep(2000);
+  }
+  return { ok: false, chain: "algorand", txHash: txId, error: "confirmation_timeout" };
+}
+
+/**
  * Broadcast an assembled Xahau MultiSign tx_blob and wait for validated ledger confirmation.
  */
 export async function submitAndVerifyXahauMultisign(signedTxBlobHex, rpcUrl = "https://xahau-test.net") {
@@ -350,7 +529,9 @@ export async function collectAndBroadcastCertificateSettlements({
   certificate,
   requiredSignatures = 4,
   xahauRpcUrl = "https://xahau-test.net",
+  xrplRpcUrl = "https://s.altnet.rippletest.net:51234",
   stellarHorizonUrl = "https://horizon-testnet.stellar.org",
+  algorandAlgodUrl = "https://testnet-api.algonode.cloud",
 } = {}) {
   const payloads = certificate?.result?.settlementPayloads;
   if (!Array.isArray(payloads) || payloads.length === 0) {
@@ -386,13 +567,13 @@ export async function collectAndBroadcastCertificateSettlements({
       const pk = String(share.nodePubkey || "").toLowerCase();
       if (!pk || validSigsByNode.has(pk)) continue;
 
-      if (settlement.chain === "xahau") {
+      if (settlement.chain === "xahau" || settlement.chain === "xrpl") {
         const msgBuf = buildXahauMultisignSigningPayload(settlement.txBlobHex, pk);
         const sigBuf = Buffer.from(String(share.signatureHex || ""), "hex");
         if (verifyRawEd25519(msgBuf, sigBuf, pk)) {
           validSigsByNode.set(pk, share);
         }
-      } else if (settlement.chain === "stellar") {
+      } else if (settlement.chain === "stellar" || settlement.chain === "algorand") {
         const digestBuf = Buffer.from(String(settlement.digestHex || ""), "hex");
         const sigBuf = Buffer.from(String(share.signatureHex || ""), "hex");
         if (verifyRawEd25519(digestBuf, sigBuf, pk)) {
@@ -422,6 +603,20 @@ export async function collectAndBroadcastCertificateSettlements({
         signedTxBlobHex: assembled.txBlobHex,
         signersUsed: chosen.map((s) => s.xahauAddress || hpPubkeyToXahauAddress(s.nodePubkey)),
       });
+    } else if (settlement.chain === "xrpl") {
+      const assembled = assembleSignedXrplMultisignBlob(
+        settlement,
+        chosen.map((s) => ({
+          signingPubKeyHex: s.signingPubKeyHex || s.nodePubkey.toUpperCase(),
+          signatureHex: s.signatureHex,
+        }))
+      );
+      const broadcast = await submitAndVerifyXrplMultisign(assembled.txBlobHex, xrplRpcUrl);
+      results.push({
+        ...broadcast,
+        signedTxBlobHex: assembled.txBlobHex,
+        signersUsed: chosen.map((s) => s.xahauAddress || hpPubkeyToXahauAddress(s.nodePubkey)),
+      });
     } else if (settlement.chain === "stellar") {
       const envelopeXdrBase64 = assembleSignedStellarEnvelopeXdr(
         settlement.txBodyXdrHex,
@@ -435,6 +630,20 @@ export async function collectAndBroadcastCertificateSettlements({
         ...broadcast,
         envelopeXdrBase64,
         signersUsed: chosen.map((s) => s.stellarAddress || hpPubkeyToStellarAddress(s.nodePubkey)),
+      });
+    } else if (settlement.chain === "algorand") {
+      const assembled = assembleSignedAlgorandMultisigBlob(
+        settlement,
+        chosen.map((s) => ({
+          pub32: hpPubkeyToRaw32(s.nodePubkey),
+          signatureHex: s.signatureHex,
+        }))
+      );
+      const broadcast = await submitAndVerifyAlgorandMultisig(assembled.signedTxnBytes, algorandAlgodUrl);
+      results.push({
+        ...broadcast,
+        signedTxnBase64: assembled.signedTxnBase64,
+        signersUsed: chosen.map((s) => hpPubkeyToAlgorandAddress(s.nodePubkey)),
       });
     }
   }

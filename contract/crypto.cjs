@@ -89,13 +89,23 @@ function blake2bCompress(h, block, t, isLast) {
 }
 
 /**
- * Compute RFC-7693 Blake2b with outlen = 32 bytes (256-bit digest required by Substrate / Midnight).
+ * Compute RFC-7693 Blake2b with configurable outlen (1..64 bytes) and optional 16-byte personalization.
  */
-function blake2b256(input) {
+function blake2bPersonalized(input, outlen = 32, personalization16 = null) {
   const buf = Buffer.isBuffer(input) ? input : Buffer.from(input);
-  const outlen = 32;
+  const outBytes = Math.max(1, Math.min(64, Number(outlen || 32)));
   const h = BLAKE2B_IV.slice();
-  h[0] ^= 0x01010000n ^ BigInt(outlen);
+  h[0] ^= 0x01010000n ^ BigInt(outBytes);
+  if (personalization16 !== null && personalization16 !== undefined) {
+    const pers = Buffer.isBuffer(personalization16)
+      ? personalization16
+      : Buffer.from(personalization16);
+    if (pers.length !== 16) {
+      throw new Error(`Blake2b personalization must be exactly 16 bytes (got ${pers.length})`);
+    }
+    h[6] ^= pers.readBigUInt64LE(0);
+    h[7] ^= pers.readBigUInt64LE(8);
+  }
 
   const len = buf.length;
   let offset = 0;
@@ -117,11 +127,18 @@ function blake2b256(input) {
     blake2bCompress(h, block, t, true);
   }
 
-  const out = Buffer.alloc(outlen);
-  for (let i = 0; i < 4; i++) {
-    out.writeBigUInt64LE(h[i], i * 8);
+  const full = Buffer.alloc(64);
+  for (let i = 0; i < 8; i++) {
+    full.writeBigUInt64LE(h[i], i * 8);
   }
-  return out;
+  return full.subarray(0, outBytes);
+}
+
+/**
+ * Compute RFC-7693 Blake2b with outlen = 32 bytes (256-bit digest required by Substrate / Midnight).
+ */
+function blake2b256(input) {
+  return blake2bPersonalized(input, 32, null);
 }
 
 function stripHexPrefix(hex) {
@@ -199,13 +216,95 @@ function verifySubstrateHeaderBlake2b(header, expectedHashHex) {
   };
 }
 
+function doubleSha256(buf) {
+  return crypto.createHash("sha256").update(crypto.createHash("sha256").update(buf).digest()).digest();
+}
+
+function compactBitsToTarget(bits) {
+  const u = Number(bits) >>> 0;
+  const exponent = u >>> 24;
+  const mantissa = u & 0x007fffff;
+  const negative = (u & 0x00800000) !== 0;
+  if (negative || mantissa === 0) return 0n;
+  if (exponent <= 3) {
+    return BigInt(mantissa) >> BigInt(8 * (3 - exponent));
+  }
+  return BigInt(mantissa) << BigInt(8 * (exponent - 3));
+}
+
+function readBitcoinVarInt(buf, offset) {
+  if (offset >= buf.length) throw new Error("Unexpected EOF reading varint");
+  const first = buf[offset];
+  if (first < 0xfd) return { val: first, next: offset + 1 };
+  if (first === 0xfd) return { val: buf.readUInt16LE(offset + 1), next: offset + 3 };
+  if (first === 0xfe) return { val: buf.readUInt32LE(offset + 1), next: offset + 5 };
+  return { val: Number(buf.readBigUInt64LE(offset + 1)), next: offset + 9 };
+}
+
+function parseSerializedBitcoinTx(buf, offset) {
+  const start = offset;
+  let off = offset;
+  const versionBuf = buf.subarray(off, off + 4);
+  off += 4;
+  let hasWitness = false;
+  if (buf[off] === 0x00 && buf[off + 1] !== 0x00) {
+    hasWitness = true;
+    off += 2;
+  }
+  const coreStart = off;
+  const vin = readBitcoinVarInt(buf, off);
+  off = vin.next;
+  for (let i = 0; i < vin.val; i++) {
+    off += 36; // prevout hash (32) + index (4)
+    const sl = readBitcoinVarInt(buf, off);
+    off = sl.next + sl.val + 4; // scriptSig + sequence (4)
+  }
+  const vout = readBitcoinVarInt(buf, off);
+  off = vout.next;
+  for (let i = 0; i < vout.val; i++) {
+    off += 8; // value (8)
+    const sl = readBitcoinVarInt(buf, off);
+    off = sl.next + sl.val; // scriptPubKey
+  }
+  const coreEnd = off;
+  if (hasWitness) {
+    for (let i = 0; i < vin.val; i++) {
+      const wc = readBitcoinVarInt(buf, off);
+      off = wc.next;
+      for (let j = 0; j < wc.val; j++) {
+        const wl = readBitcoinVarInt(buf, off);
+        off = wl.next + wl.val;
+      }
+    }
+  }
+  const locktimeBuf = buf.subarray(off, off + 4);
+  off += 4;
+  const txBuf = buf.subarray(start, off);
+  const nonWitnessBuf = hasWitness
+    ? Buffer.concat([versionBuf, buf.subarray(coreStart, coreEnd), locktimeBuf])
+    : txBuf;
+  return { txBuf, nonWitnessBuf, hasWitness, next: off };
+}
+
+function computeMerkleRootFromBranch(leafLE32, branchLE32Arr, index) {
+  let cur = Buffer.from(leafLE32);
+  let idx = Number(index) >>> 0;
+  for (const sib of branchLE32Arr) {
+    cur = idx & 1 ? doubleSha256(Buffer.concat([sib, cur])) : doubleSha256(Buffer.concat([cur, sib]));
+    idx >>>= 1;
+  }
+  return cur;
+}
+
 /**
  * Verify an 80-byte raw Bitcoin block header: double-SHA256 block hash + compact nBits PoW target check.
  */
 function verifyBitcoinHeaderPoW(rawHeaderHex80Bytes) {
-  const buf = hexToBuf(rawHeaderHex80Bytes, 80);
-  const first = crypto.createHash("sha256").update(buf).digest();
-  const second = crypto.createHash("sha256").update(first).digest();
+  const buf = Buffer.isBuffer(rawHeaderHex80Bytes)
+    ? rawHeaderHex80Bytes
+    : hexToBuf(rawHeaderHex80Bytes, 80);
+  if (buf.length !== 80) throw new Error(`Expected 80-byte header, got ${buf.length}`);
+  const second = doubleSha256(buf);
   const blockHash = Buffer.from(second).reverse().toString("hex");
 
   const version = buf.readInt32LE(0);
@@ -216,17 +315,7 @@ function verifyBitcoinHeaderPoW(rawHeaderHex80Bytes) {
   const nonce = buf.readUInt32LE(76);
   const bitsHex = bits.toString(16).padStart(8, "0");
 
-  const exponent = bits >>> 24;
-  const mantissa = bits & 0x007fffff;
-  const negative = (bits & 0x00800000) !== 0;
-  let target = 0n;
-  if (!negative && mantissa !== 0) {
-    if (exponent <= 3) {
-      target = BigInt(mantissa) >> BigInt(8 * (3 - exponent));
-    } else {
-      target = BigInt(mantissa) << BigInt(8 * (exponent - 3));
-    }
-  }
+  const target = compactBitsToTarget(bits);
   const hashVal = BigInt(`0x${blockHash}`);
   const powValid = target > 0n && hashVal <= target;
 
@@ -238,6 +327,260 @@ function verifyBitcoinHeaderPoW(rawHeaderHex80Bytes) {
     timestamp,
     bitsHex,
     nonce,
+    powValid,
+  };
+}
+
+/**
+ * Verify an 80-byte raw Litecoin / pre-AuxPoW Dogecoin block header using scrypt(N=1024, r=1, p=1) PoW.
+ */
+function verifyScryptHeaderPoW(rawHeaderHex80Bytes) {
+  const buf = Buffer.isBuffer(rawHeaderHex80Bytes)
+    ? rawHeaderHex80Bytes
+    : hexToBuf(rawHeaderHex80Bytes, 80);
+  if (buf.length !== 80) throw new Error(`Expected 80-byte scrypt header, got ${buf.length}`);
+  const blockHash = Buffer.from(doubleSha256(buf)).reverse().toString("hex");
+  const scryptRaw = crypto.scryptSync(buf, buf, 32, { N: 1024, r: 1, p: 1 });
+  const powHash = Buffer.from(scryptRaw).reverse().toString("hex");
+
+  const version = buf.readInt32LE(0);
+  const prevBlock = Buffer.from(buf.subarray(4, 36)).reverse().toString("hex");
+  const merkleRoot = Buffer.from(buf.subarray(36, 68)).reverse().toString("hex");
+  const timestamp = buf.readUInt32LE(68);
+  const bits = buf.readUInt32LE(72);
+  const nonce = buf.readUInt32LE(76);
+  const bitsHex = bits.toString(16).padStart(8, "0");
+
+  const target = compactBitsToTarget(bits);
+  const powValid = target > 0n && BigInt(`0x${powHash}`) <= target;
+
+  return {
+    blockHash,
+    powHash,
+    version,
+    prevBlock,
+    merkleRoot,
+    timestamp,
+    bitsHex,
+    nonce,
+    powValid,
+  };
+}
+
+/**
+ * Parse and cryptographically verify a Dogecoin (or AuxPoW merged-mined) header serialized
+ * in Bitcoin/Dogecoin P2P `headers` format (80-byte pure header + optional CAuxPow + optional txn_count).
+ */
+function parseAndVerifyAuxPowHeader(rawBytesOrHex, offset = 0, { expectTxnCountVarInt = true } = {}) {
+  const buf = Buffer.isBuffer(rawBytesOrHex) ? rawBytesOrHex : hexToBuf(rawBytesOrHex);
+  if (offset + 80 > buf.length) {
+    throw new Error(`Truncated header at offset ${offset} (buffer length ${buf.length})`);
+  }
+  let off = offset;
+  const childHdr80 = buf.subarray(off, off + 80);
+  off += 80;
+
+  const version = childHdr80.readInt32LE(0);
+  const childHashLE = doubleSha256(childHdr80);
+  const blockHash = Buffer.from(childHashLE).reverse().toString("hex");
+  const prevBlock = Buffer.from(childHdr80.subarray(4, 36)).reverse().toString("hex");
+  const merkleRoot = Buffer.from(childHdr80.subarray(36, 68)).reverse().toString("hex");
+  const timestamp = childHdr80.readUInt32LE(68);
+  const bits = childHdr80.readUInt32LE(72);
+  const nonce = childHdr80.readUInt32LE(76);
+  const bitsHex = bits.toString(16).padStart(8, "0");
+  const target = compactBitsToTarget(bits);
+  const isAuxPow = (version & 0x100) !== 0;
+
+  if (!isAuxPow) {
+    const pure = verifyScryptHeaderPoW(childHdr80);
+    if (expectTxnCountVarInt && off < buf.length) {
+      off = readBitcoinVarInt(buf, off).next;
+    }
+    return {
+      isAuxPow: false,
+      blockHash: pure.blockHash,
+      powHash: pure.powHash,
+      version,
+      prevBlock,
+      merkleRoot,
+      timestamp,
+      bitsHex,
+      nonce,
+      parentMerkleMatch: true,
+      auxCommittedInCoinbase: true,
+      scryptPowValid: pure.powValid,
+      powValid: pure.powValid,
+      nextOffset: off,
+    };
+  }
+
+  const cb = parseSerializedBitcoinTx(buf, off);
+  off = cb.next;
+  off += 32; // CMerkleTx::hashBlock (unused for validation)
+
+  const cbBranchCount = readBitcoinVarInt(buf, off);
+  off = cbBranchCount.next;
+  const cbBranch = [];
+  for (let i = 0; i < cbBranchCount.val; i++) {
+    cbBranch.push(buf.subarray(off, off + 32));
+    off += 32;
+  }
+  const cbIndex = buf.readUInt32LE(off);
+  off += 4;
+
+  const chainBranchCount = readBitcoinVarInt(buf, off);
+  off = chainBranchCount.next;
+  const chainBranch = [];
+  for (let i = 0; i < chainBranchCount.val; i++) {
+    chainBranch.push(buf.subarray(off, off + 32));
+    off += 32;
+  }
+  const chainIndex = buf.readUInt32LE(off);
+  off += 4;
+
+  if (off + 80 > buf.length) {
+    throw new Error(`Truncated AuxPoW parentBlock header at offset ${off}`);
+  }
+  const parentHdr80 = buf.subarray(off, off + 80);
+  off += 80;
+
+  if (expectTxnCountVarInt && off < buf.length) {
+    off = readBitcoinVarInt(buf, off).next;
+  }
+
+  const cbTxHashLE = doubleSha256(cb.nonWitnessBuf);
+  const computedParentMerkleLE = computeMerkleRootFromBranch(cbTxHashLE, cbBranch, cbIndex);
+  const parentMerkleMatch = computedParentMerkleLE.equals(parentHdr80.subarray(36, 68));
+
+  const auxRootLE = computeMerkleRootFromBranch(childHashLE, chainBranch, chainIndex);
+  const auxRootBE = Buffer.from(auxRootLE).reverse();
+  const auxCommittedInCoinbase = cb.txBuf.includes(auxRootLE) || cb.txBuf.includes(auxRootBE);
+
+  const parentScryptRaw = crypto.scryptSync(parentHdr80, parentHdr80, 32, { N: 1024, r: 1, p: 1 });
+  const powHash = Buffer.from(parentScryptRaw).reverse().toString("hex");
+  const scryptPowValid = target > 0n && BigInt(`0x${powHash}`) <= target;
+  const parentBlockHash = Buffer.from(doubleSha256(parentHdr80)).reverse().toString("hex");
+
+  return {
+    isAuxPow: true,
+    chainId: version >>> 16,
+    blockHash,
+    parentBlockHash,
+    powHash,
+    version,
+    prevBlock,
+    merkleRoot,
+    timestamp,
+    bitsHex,
+    nonce,
+    parentMerkleMatch,
+    auxCommittedInCoinbase,
+    scryptPowValid,
+    powValid: Boolean(parentMerkleMatch && auxCommittedInCoinbase && scryptPowValid),
+    nextOffset: off,
+  };
+}
+
+function unpackBitsBE(buf, bitLen) {
+  const out = [];
+  let acc = 0;
+  let bits = 0;
+  const mask = (1 << bitLen) - 1;
+  for (let i = 0; i < buf.length; i++) {
+    acc = (acc << 8) | buf[i];
+    bits += 8;
+    while (bits >= bitLen) {
+      bits -= bitLen;
+      out.push((acc >>> bits) & mask);
+      acc &= (1 << bits) - 1;
+    }
+  }
+  return out;
+}
+
+/**
+ * Cryptographically verify a Zcash Mainnet 1,487-byte block header (or raw block prefix):
+ *   1. Equihash (n=200, k=9) Wagner 9-level binary-tree XOR collision proof via RFC-7693 ZcashPoW Blake2b
+ *   2. Compact nBits PoW target check over double-SHA256 of the full 1,487-byte header
+ *   3. Extraction of finalSaplingRoot / blockCommitmentsRoot for shielded-pool anchoring
+ */
+function verifyZcashEquihashHeader(rawHeaderOrBlockHex) {
+  const fullBuf = Buffer.isBuffer(rawHeaderOrBlockHex)
+    ? rawHeaderOrBlockHex
+    : hexToBuf(rawHeaderOrBlockHex);
+  if (fullBuf.length < 1487) {
+    throw new Error(`Zcash Equihash(200,9) header requires >= 1487 bytes (got ${fullBuf.length})`);
+  }
+  const hdr1487 = fullBuf.subarray(0, 1487);
+  if (hdr1487[140] !== 0xfd || hdr1487.readUInt16LE(141) !== 1344) {
+    throw new Error("Invalid Zcash Equihash(200,9) solution length varint (expected 1344 bytes)");
+  }
+
+  const hdr140 = hdr1487.subarray(0, 140);
+  const sol1344 = hdr1487.subarray(143, 1487);
+  const blockHash = Buffer.from(doubleSha256(hdr1487)).reverse().toString("hex");
+  const version = hdr140.readInt32LE(0);
+  const prevBlock = Buffer.from(hdr140.subarray(4, 36)).reverse().toString("hex");
+  const merkleRoot = Buffer.from(hdr140.subarray(36, 68)).reverse().toString("hex");
+  const finalSaplingRoot = Buffer.from(hdr140.subarray(68, 100)).reverse().toString("hex");
+  const timestamp = hdr140.readUInt32LE(100);
+  const bits = hdr140.readUInt32LE(104);
+  const bitsHex = bits.toString(16).padStart(8, "0");
+  const nonceHex = hdr140.subarray(108, 140).toString("hex");
+
+  const pers = Buffer.alloc(16);
+  pers.write("ZcashPoW", 0, "ascii");
+  pers.writeUInt32LE(200, 8);
+  pers.writeUInt32LE(9, 12);
+
+  const indices = unpackBitsBE(sol1344, 21);
+  let validTree = indices.length === 512 && new Set(indices).size === 512;
+  if (validTree) {
+    let cur = indices.map((idx) => {
+      const inBuf = Buffer.alloc(144);
+      hdr140.copy(inBuf, 0);
+      inBuf.writeUInt32LE(idx >>> 1, 140);
+      const digest50 = blake2bPersonalized(inBuf, 50, pers);
+      const half25 = (idx & 1) === 0 ? digest50.subarray(0, 25) : digest50.subarray(25, 50);
+      return { limbs: unpackBitsBE(half25, 20), minIdx: idx };
+    });
+
+    for (let step = 0; step < 9 && validTree; step++) {
+      const next = [];
+      for (let i = 0; i < cur.length; i += 2) {
+        const a = cur[i];
+        const b = cur[i + 1];
+        if (a.minIdx >= b.minIdx || (a.limbs[step] ^ b.limbs[step]) !== 0) {
+          validTree = false;
+          break;
+        }
+        const xored = new Array(10);
+        for (let k = 0; k < 10; k++) xored[k] = a.limbs[k] ^ b.limbs[k];
+        next.push({ limbs: xored, minIdx: a.minIdx });
+      }
+      cur = next;
+    }
+    if (validTree) {
+      validTree = cur.length === 1 && cur[0].limbs.every((x) => x === 0);
+    }
+  }
+
+  const target = compactBitsToTarget(bits);
+  const targetValid = target > 0n && BigInt(`0x${blockHash}`) <= target;
+  const powValid = Boolean(validTree && targetValid);
+
+  return {
+    blockHash,
+    version,
+    prevBlock,
+    merkleRoot,
+    finalSaplingRoot,
+    timestamp,
+    bitsHex,
+    nonceHex,
+    equihashValid: validTree,
+    targetValid,
     powValid,
   };
 }
@@ -367,10 +710,15 @@ function sha256Hex(input) {
 }
 
 module.exports = {
+  blake2bPersonalized,
   blake2b256,
+  compactBitsToTarget,
   encodeScaleCompact,
   verifySubstrateHeaderBlake2b,
   verifyBitcoinHeaderPoW,
+  verifyScryptHeaderPoW,
+  parseAndVerifyAuxPowHeader,
+  verifyZcashEquihashHeader,
   verifyStellarHeaderXdr,
   signWithHpKey,
   verifyWithHpPubkey,

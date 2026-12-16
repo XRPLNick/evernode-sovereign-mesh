@@ -17,9 +17,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build OCI runtime image to extract SHA-256 verified upstream binaries
+      - name: Build OCI runtime image with portable baseline x86-64 Helios & SHA-256 verified upstream binaries
         run: |
-          docker build -t sovereign-mesh-bins-builder:local .
+          docker build --build-arg BUILD_PORTABLE_HELIOS=true -t sovereign-mesh-bins-builder:local .
 
       - name: Package portable Linux amd64 binary tarball (Ubuntu 20.04+ compatible)
         env:

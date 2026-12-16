@@ -23,9 +23,74 @@ import path from "node:path";
 export const DEFAULT_BEACON_RPCS = [
   "https://ethereum-beacon-api.publicnode.com",
   "https://lodestar-mainnet.chainsafe.io",
+  "https://eth-beacon-chain.drpc.org",
 ];
 
-export const DEFAULT_EXECUTION_RPC = "https://eth.drpc.org";
+export const DEFAULT_EXECUTION_RPCS = [
+  "https://ethereum-rpc.publicnode.com",
+  "https://eth.drpc.org",
+  "https://1rpc.io/eth",
+];
+
+export const DEFAULT_EXECUTION_RPC = DEFAULT_EXECUTION_RPCS[0];
+
+/**
+ * Probe multiple independent Ethereum Execution RPCs and return the healthiest synced endpoint
+ * (eliminating single-execution-RPC stalls for Helios while Helios itself verifies every MPT proof locally).
+ */
+export async function selectHealthyExecutionRpc({
+  executionRpcs = DEFAULT_EXECUTION_RPCS,
+  excludeRpc = "",
+  expectedChainId = 1,
+  timeoutMs = 5000,
+} = {}) {
+  const list = (Array.isArray(executionRpcs) && executionRpcs.length > 0 ? executionRpcs : DEFAULT_EXECUTION_RPCS)
+    .map((u) => String(u || "").trim())
+    .filter(Boolean);
+  const candidates = excludeRpc && list.length > 1 ? list.filter((u) => u !== excludeRpc) : list;
+
+  const probes = await Promise.allSettled(
+    candidates.map(async (url) => {
+      const started = Date.now();
+      const [cidRes, blkRes] = await Promise.all([
+        fetchJson(
+          url,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_chainId", params: [] }),
+          },
+          timeoutMs
+        ),
+        fetchJson(
+          url,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "eth_blockNumber", params: [] }),
+          },
+          timeoutMs
+        ),
+      ]);
+      const chainId = Number(BigInt(cidRes?.result || "0x0"));
+      const blockNumber = Number(BigInt(blkRes?.result || "0x0"));
+      if (chainId !== expectedChainId || blockNumber <= 0) {
+        throw new Error(`Invalid chainId=${chainId} or blockNumber=${blockNumber}`);
+      }
+      return { url, chainId, blockNumber, latencyMs: Date.now() - started };
+    })
+  );
+
+  const ok = probes
+    .filter((p) => p.status === "fulfilled")
+    .map((p) => p.value)
+    .sort((a, b) => b.blockNumber - a.blockNumber || a.latencyMs - b.latencyMs);
+
+  if (ok.length === 0) {
+    return { url: candidates[0] || DEFAULT_EXECUTION_RPC, fallback: true, healthyCount: 0 };
+  }
+  return { ...ok[0], fallback: false, healthyCount: ok.length };
+}
 
 export const ETHEREUM_DEPOSIT_CONTRACT = "0x00000000219ab540356cBB839Cbe05303d7705Fa";
 

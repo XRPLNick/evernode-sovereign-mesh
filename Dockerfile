@@ -13,10 +13,30 @@ ARG BITCOIN_IMAGE=docker.io/bitcoin/bitcoin:28.1
 ARG MITHRIL_IMAGE=ghcr.io/input-output-hk/mithril-client:latest
 ARG HELIOS_VERSION=0.12.2
 ARG HELIOS_SHA256=1fd773576b54040cd2c6e28d1f5b4103b0bbc22fffe77344ffea8fe9b8f108d8
+ARG BUILD_PORTABLE_HELIOS=false
 
 FROM ${SASHIMONO_IMAGE} AS sashimono
 FROM ${BITCOIN_IMAGE} AS bitcoin
 FROM ${MITHRIL_IMAGE} AS mithril
+
+# Optional baseline x86-64 Helios builder (prevents SIGILL on older non-AVX2/BMI2 Evernode host CPUs)
+FROM docker.io/library/rust:1.85-bookworm AS helios-builder
+ARG HELIOS_VERSION=0.12.2
+ARG HELIOS_SHA256=1fd773576b54040cd2c6e28d1f5b4103b0bbc22fffe77344ffea8fe9b8f108d8
+ARG BUILD_PORTABLE_HELIOS=false
+RUN set -e; \
+    if [ "${BUILD_PORTABLE_HELIOS}" = "true" ]; then \
+      apt-get update && apt-get install -y --no-install-recommends git pkg-config libssl-dev clang && rm -rf /var/lib/apt/lists/*; \
+      git clone --depth 1 --branch "${HELIOS_VERSION}" https://github.com/a16z/helios.git /src/helios; \
+      cd /src/helios && RUSTFLAGS="-C target-cpu=x86-64 -C target-feature=-avx,-avx2,-bmi1,-bmi2" cargo build --release --locked --bin helios; \
+      install -m 0755 /src/helios/target/release/helios /usr/local/bin/helios; \
+    else \
+      curl -fsSL "https://github.com/a16z/helios/releases/download/${HELIOS_VERSION}/helios_linux_amd64.tar.gz" -o /tmp/helios.tar.gz; \
+      echo "${HELIOS_SHA256}  /tmp/helios.tar.gz" | sha256sum -c -; \
+      tar -xzf /tmp/helios.tar.gz -C /tmp; \
+      install -m 0755 /tmp/helios /usr/local/bin/helios; \
+      rm -rf /tmp/helios /tmp/helios.tar.gz; \
+    fi
 
 FROM docker.io/library/node:20-slim AS contract-deps
 WORKDIR /opt/sovereign-mesh/contract
@@ -76,13 +96,8 @@ COPY --from=bitcoin /opt/bitcoin-28.1/bin/bitcoin-cli /usr/local/bin/bitcoin-cli
 # 3. Official IOG Cardano Mithril Client (statically linked)
 COPY --from=mithril /app/bin/mithril-client /usr/local/bin/mithril-client
 
-# 4. Official a16z Ethereum Helios v0.12.2 Rust Light Client (SHA-256 verified)
-RUN set -e; \
-    curl -fsSL "https://github.com/a16z/helios/releases/download/${HELIOS_VERSION}/helios_linux_amd64.tar.gz" -o /tmp/helios.tar.gz; \
-    echo "${HELIOS_SHA256}  /tmp/helios.tar.gz" | sha256sum -c -; \
-    tar -xzf /tmp/helios.tar.gz -C /tmp; \
-    install -m 0755 /tmp/helios /usr/local/bin/helios; \
-    rm -rf /tmp/helios /tmp/helios.tar.gz
+# 4. Official a16z Ethereum Helios v0.12.2 Rust Light Client (portable x86-64 when BUILD_PORTABLE_HELIOS=true)
+COPY --from=helios-builder /usr/local/bin/helios /usr/local/bin/helios
 
 # 5. Modular SDK, Pluggable Adapters, Reference Examples, Contract, Supervisor & Live Consensus X-Ray Dashboard
 COPY mesh.json /opt/sovereign-mesh/mesh.json
@@ -95,6 +110,8 @@ COPY container/package.json /opt/sovereign-mesh/container/package.json
 COPY container/entrypoint.sh /opt/sovereign-mesh/container/entrypoint.sh
 COPY container/bootstrap-bundle-daemon.mjs /opt/sovereign-mesh/container/bootstrap-bundle-daemon.mjs
 COPY container/cgroup-telemetry.mjs /opt/sovereign-mesh/container/cgroup-telemetry.mjs
+COPY container/daemons.mjs /opt/sovereign-mesh/container/daemons.mjs
+COPY container/p2p-spv.mjs /opt/sovereign-mesh/container/p2p-spv.mjs
 COPY container/log-rotator.mjs /opt/sovereign-mesh/container/log-rotator.mjs
 COPY container/crypto-primitives.mjs /opt/sovereign-mesh/container/crypto-primitives.mjs
 COPY container/verifiers.mjs /opt/sovereign-mesh/container/verifiers.mjs

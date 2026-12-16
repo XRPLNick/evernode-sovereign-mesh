@@ -144,6 +144,131 @@ function normalizeRawMeshConfig(raw = {}) {
   };
 }
 
+function computeRecommendedHostResources(config) {
+  const chains = Array.isArray(config?.chains) ? config.chains : [];
+  const opts = config?.chainOptions || {};
+  const btcNet = String(config?.deployment?.bitcoinNetwork || "signet").toLowerCase();
+
+  let recommendedRamMb = 256; // hpcore + supervisor.mjs baseline
+  let recommendedDiskMb = 1000;
+  const breakdown = {
+    baseRuntime: { ramMb: 256, diskMb: 1000, mode: "hpcore+supervisor" },
+  };
+
+  for (const chain of chains) {
+    const co = opts[chain] && typeof opts[chain] === "object" ? opts[chain] : {};
+    let ramMb = 64;
+    let diskMb = 50;
+    let mode = "light";
+
+    if (chain === "bitcoin") {
+      if (btcNet === "mainnet") {
+        ramMb = 2048;
+        diskMb = 22000;
+        mode = "bitcoind-pruned-mainnet";
+      } else {
+        ramMb = 1100;
+        diskMb = 6000;
+        mode = `bitcoind-pruned-${btcNet}`;
+      }
+    } else if (chain === "ethereum") {
+      ramMb = 150;
+      diskMb = 200;
+      mode = "helios-bls12-381-light";
+    } else if (chain === "cardano") {
+      if (co.mode === "relay") {
+        ramMb = 18432;
+        diskMb = 220000;
+        mode = "cardano-node-full-relay";
+      } else {
+        ramMb = 256;
+        diskMb = 500;
+        mode = "mithril-spo+p2p-probe";
+      }
+    } else if (chain === "stellar") {
+      if (co.localDaemon === true) {
+        ramMb = 768;
+        diskMb = 4000;
+        mode = "stellar-core-sqlite-watcher";
+      } else {
+        mode = "xdr-sha256-quorum";
+      }
+    } else if (chain === "midnight") {
+      if (co.localDaemon === true) {
+        ramMb = co.localIndexer ? 2560 : 1024;
+        diskMb = co.localIndexer ? 12000 : 4000;
+        mode = co.localIndexer ? "midnight-node+indexer" : "midnight-node-pruned";
+      } else {
+        mode = "scale-blake2b256-finality";
+      }
+    } else if (chain === "xahau") {
+      if (co.localDaemon === true) {
+        ramMb = 2048;
+        diskMb = 6000;
+        mode = "xahaud-online-delete-256";
+      } else {
+        mode = "unl-ledger-quorum";
+      }
+    } else if (chain === "xrpl") {
+      if (co.localDaemon === true) {
+        ramMb = 2560;
+        diskMb = 8000;
+        mode = "rippled-online-delete-256";
+      } else {
+        mode = "xrpl-unl-ledger-quorum";
+      }
+    } else if (chain === "litecoin") {
+      if (co.localDaemon === true) {
+        ramMb = 1024;
+        diskMb = 6000;
+        mode = "litecoind-pruned-550";
+      } else {
+        mode = "direct-tcp-p2p-scrypt-spv";
+      }
+    } else if (chain === "dogecoin") {
+      if (co.localDaemon === true) {
+        ramMb = 1280;
+        diskMb = 8000;
+        mode = "dogecoind-pruned-2200";
+      } else {
+        mode = "direct-tcp-p2p-auxpow-spv";
+      }
+    } else if (chain === "algorand") {
+      if (co.localDaemon === true) {
+        ramMb = 1536;
+        diskMb = 14000;
+        mode = "algod-fast-catchup";
+      } else {
+        mode = "multi-node-round+stateproof";
+      }
+    } else if (chain === "solana") {
+      ramMb = 96;
+      diskMb = 50;
+      mode = "finalized-bankhash-quorum";
+    } else if (chain === "zcash") {
+      if (co.mode === "full-zebrad") {
+        ramMb = 8192;
+        diskMb = 280000;
+        mode = "zebrad-full-node";
+      } else {
+        ramMb = 128;
+        diskMb = 250;
+        mode = "equihash-200-9-header";
+      }
+    }
+
+    recommendedRamMb += ramMb;
+    recommendedDiskMb += diskMb;
+    breakdown[chain] = { ramMb, diskMb, mode };
+  }
+
+  return {
+    recommendedRamMb,
+    recommendedDiskMb,
+    breakdown,
+  };
+}
+
 function validateMeshConfig(rawConfig, { customChainIds = [] } = {}) {
   const errors = [];
   const warnings = [];
@@ -253,8 +378,50 @@ function validateMeshConfig(rawConfig, { customChainIds = [] } = {}) {
     errors.push(`Unsupported deployment.bitcoinNetwork "${config.deployment.bitcoinNetwork}"`);
   }
 
+  // Honest Evernode container hardware guardrails (prevent OOM / disk exhaustion on public slots)
+  if (config.chains.includes("bitcoin") && config.deployment.bitcoinNetwork === "mainnet" && config.deployment.minDiskMb < 22000) {
+    errors.push(
+      `Bitcoin Mainnet pruned mode (-prune=550) requires deployment.minDiskMb >= 22000 (~12-15 GB UTXO chainstate; got ${config.deployment.minDiskMb})`
+    );
+  }
+  if (config.chainOptions?.solana?.mode === "full-validator") {
+    errors.push(
+      `Solana full validator requires >= 256 GB RAM and >= 2 TB NVMe and cannot run inside Evernode Sashimono containers; use light finalized quorum mode`
+    );
+  }
+  if (config.chainOptions?.cardano?.mode === "relay") {
+    if (
+      config.deployment.mode === "public" ||
+      config.deployment.minRamMb < 16384 ||
+      config.deployment.minDiskMb < 200000
+    ) {
+      errors.push(
+        `Cardano full relay mode requires deployment.mode="pinned" with minRamMb >= 16384 and minDiskMb >= 200000 (~200 GB immutable+ledger DB); use default Mithril mode on public hosts`
+      );
+    }
+  }
+  if (config.chainOptions?.zcash?.mode === "full-zebrad") {
+    if (config.deployment.mode === "public" || config.deployment.minDiskMb < 260000) {
+      errors.push(
+        `Zcash full-zebrad mode requires deployment.mode="pinned" with minDiskMb >= 260000 (~270 GB chain); use default Equihash header mode on public hosts`
+      );
+    }
+  }
+
   if (!config.app.entry || typeof config.app.entry !== "string") {
     errors.push("app.entry must be a non-empty relative path to a defineMeshApp CJS module");
+  }
+
+  const resourceEstimate = computeRecommendedHostResources(config);
+  if (config.deployment.minRamMb < resourceEstimate.recommendedRamMb) {
+    warnings.push(
+      `deployment.minRamMb (${config.deployment.minRamMb} MB) is below recommended ${resourceEstimate.recommendedRamMb} MB for enabled chains/daemons`
+    );
+  }
+  if (config.deployment.minDiskMb < resourceEstimate.recommendedDiskMb) {
+    warnings.push(
+      `deployment.minDiskMb (${config.deployment.minDiskMb} MB) is below recommended ${resourceEstimate.recommendedDiskMb} MB for enabled chains/daemons`
+    );
   }
 
   const bftMath = computeBftMath(config.validators, config.consensus.threshold);
@@ -264,6 +431,7 @@ function validateMeshConfig(rawConfig, { customChainIds = [] } = {}) {
     warnings,
     config,
     bftMath,
+    resourceEstimate,
   };
 }
 
@@ -333,6 +501,7 @@ module.exports = {
   XAHAU_CLASSIC_ADDR_RE,
   quorumNeeded,
   computeBftMath,
+  computeRecommendedHostResources,
   validateMeshConfig,
   defineMeshConfig,
   validateMeshApp,

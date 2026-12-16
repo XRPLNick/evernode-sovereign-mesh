@@ -17,6 +17,7 @@ export const {
   XAHAU_CLASSIC_ADDR_RE,
   quorumNeeded,
   computeBftMath,
+  computeRecommendedHostResources,
   validateMeshConfig,
   defineMeshConfig,
   validateMeshApp,

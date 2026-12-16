@@ -12,6 +12,7 @@
 
 const crypto = require("node:crypto");
 
+const STD_B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const XRPL_B58_ALPHABET = "rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz";
 const XRPL_B58_MAP = new Map([...XRPL_B58_ALPHABET].map((ch, idx) => [ch, BigInt(idx)]));
 
@@ -25,6 +26,8 @@ const STELLAR_TESTNET_PASSPHRASE = "Test SDF Network ; September 2015";
 const STELLAR_PUBNET_PASSPHRASE = "Public Global Stellar Network ; September 2015";
 const XAHAU_TESTNET_NETWORK_ID = 21338;
 const XAHAU_MAINNET_NETWORK_ID = 21337;
+const XRPL_MAINNET_NETWORK_ID = 0;
+const XRPL_TESTNET_NETWORK_ID = 1;
 
 function sha256(buf) {
   return crypto.createHash("sha256").update(buf).digest();
@@ -32,6 +35,29 @@ function sha256(buf) {
 
 function sha512Half(buf) {
   return crypto.createHash("sha512").update(buf).digest().subarray(0, 32);
+}
+
+function sha512_256(buf) {
+  return crypto.createHash("sha512-256").update(buf).digest();
+}
+
+function stdBase58Encode(buf) {
+  let num = 0n;
+  for (const b of buf) num = (num << 8n) | BigInt(b);
+  let out = "";
+  while (num > 0n) {
+    out = STD_B58_ALPHABET[Number(num % 58n)] + out;
+    num /= 58n;
+  }
+  for (const b of buf) {
+    if (b === 0) out = STD_B58_ALPHABET[0] + out;
+    else break;
+  }
+  return out;
+}
+
+function hpPubkeyToSolanaAddress(hpPubkeyHex) {
+  return stdBase58Encode(hpPubkeyToRaw32(hpPubkeyHex));
 }
 
 function ripemd160(buf) {
@@ -297,7 +323,6 @@ function serializeXahauPaymentFields(params, signerEntries = null) {
 
   const fields = [
     encodeXrplUInt16(2, 0), // TransactionType = Payment (0)
-    encodeXrplUInt32(1, networkId), // NetworkID (2, 1)
     encodeXrplUInt32(2, flags), // Flags (2, 2)
     encodeXrplUInt32(4, sequence), // Sequence (2, 4)
     encodeXrplNativeAmount(1, amountDrops), // Amount (6, 1)
@@ -306,6 +331,10 @@ function serializeXahauPaymentFields(params, signerEntries = null) {
     encodeXrplAccountId(1, account), // Account (8, 1)
     encodeXrplAccountId(3, destination), // Destination (8, 3)
   ];
+  // XRPL protocol rule: omit NetworkID for standard XRPL networks <= 1024 (Mainnet=0, Testnet=1); include for Xahau (>= 21337)
+  if (networkId !== null && networkId !== undefined && Number.isInteger(Number(networkId)) && Number(networkId) > 1024) {
+    fields.push(encodeXrplUInt32(1, Number(networkId))); // NetworkID (2, 1)
+  }
 
   const memosField = encodeXrplMemosArray(memoTypeUtf8, memoDataUtf8);
   if (memosField) fields.push(memosField);
@@ -370,6 +399,285 @@ function assembleSignedXahauMultisignBlob(paymentSettlement, signerEntries) {
   return {
     txBlobHex: signedBuf.toString("hex").toUpperCase(),
     txHash,
+  };
+}
+
+function buildDeterministicXrplPayment({
+  account,
+  destination,
+  amountDrops,
+  feeDrops = "100",
+  sequence,
+  networkId = null,
+  flags = 0x80000000,
+  memoTypeUtf8 = "",
+  memoDataUtf8 = "",
+}) {
+  const txParams = {
+    account: String(account).trim(),
+    destination: String(destination).trim(),
+    amountDrops: String(amountDrops),
+    feeDrops: String(feeDrops),
+    sequence: Number(sequence),
+    networkId: networkId === null || networkId === undefined ? null : Number(networkId),
+    flags: Number(flags) >>> 0,
+    memoTypeUtf8: String(memoTypeUtf8 || ""),
+    memoDataUtf8: String(memoDataUtf8 || ""),
+  };
+  const unsignedBlob = serializeXahauPaymentFields(txParams, null);
+  return {
+    chain: "xrpl",
+    networkId: txParams.networkId,
+    signingMode: "xrpl_multisign_txblob",
+    ...txParams,
+    txBlobHex: unsignedBlob.toString("hex").toUpperCase(),
+  };
+}
+
+function assembleSignedXrplMultisignBlob(paymentSettlement, signerEntries) {
+  return assembleSignedXahauMultisignBlob(paymentSettlement, signerEntries);
+}
+
+const hpPubkeyToXrplAddress = hpPubkeyToXahauAddress;
+
+/* ===========================
+ *  Algorand Native M-of-N Ed25519 Multisig & Canonical MsgPack Codec
+ * =========================== */
+
+function encodeAlgorandAddress(raw32) {
+  if (!Buffer.isBuffer(raw32) || raw32.length !== 32) {
+    throw new Error("Algorand public key / address digest must be exactly 32 bytes");
+  }
+  const checksum4 = sha512_256(raw32).subarray(28, 32);
+  return base32Encode(Buffer.concat([raw32, checksum4]));
+}
+
+function decodeAlgorandAddress(addr58) {
+  const clean = String(addr58 || "").trim().toUpperCase();
+  if (clean.length !== 58) {
+    throw new Error(`Invalid Algorand address length (${clean.length}, expected 58): "${addr58}"`);
+  }
+  const decoded = base32Decode(clean);
+  if (decoded.length !== 36) {
+    throw new Error(`Invalid Algorand decoded byte length (${decoded.length})`);
+  }
+  const pub32 = decoded.subarray(0, 32);
+  const checksum4 = decoded.subarray(32, 36);
+  const expected4 = sha512_256(pub32).subarray(28, 32);
+  if (!checksum4.equals(expected4)) {
+    throw new Error(`Invalid Algorand address SHA-512/256 checksum: "${addr58}"`);
+  }
+  return pub32;
+}
+
+function hpPubkeyToAlgorandAddress(hpPubkeyHex) {
+  return encodeAlgorandAddress(hpPubkeyToRaw32(hpPubkeyHex));
+}
+
+function deriveAlgorandMultisigAddress(validatorHpPubkeys, threshold = 4, version = 1) {
+  if (!Array.isArray(validatorHpPubkeys) || validatorHpPubkeys.length < threshold) {
+    throw new Error(`Need at least ${threshold} validator public keys for Algorand Multisig`);
+  }
+  const rawPubs = validatorHpPubkeys.map((pk) => hpPubkeyToRaw32(pk));
+  const preimage = Buffer.concat([
+    Buffer.from("MultisigAddr", "ascii"),
+    Buffer.from([Number(version) & 0xff, Number(threshold) & 0xff]),
+    ...rawPubs,
+  ]);
+  const raw32 = sha512_256(preimage);
+  return {
+    address: encodeAlgorandAddress(raw32),
+    raw32,
+    version: Number(version),
+    threshold: Number(threshold),
+    participantAddresses: rawPubs.map((p) => encodeAlgorandAddress(p)),
+    participantPubkeysHex: rawPubs.map((p) => p.toString("hex")),
+  };
+}
+
+function isAlgorandZeroValue(val) {
+  if (val === undefined || val === null || val === false || val === "" || val === 0 || val === 0n) return true;
+  if (Buffer.isBuffer(val) && val.length === 0) return true;
+  if (Array.isArray(val) && val.length === 0) return true;
+  return false;
+}
+
+function encodeMsgPackUint(n) {
+  const v = typeof n === "bigint" ? n : BigInt(n);
+  if (v < 0n) throw new Error(`Algorand canonical MsgPack unsigned integer cannot be negative: ${v}`);
+  if (v <= 0x7fn) return Buffer.from([Number(v)]);
+  if (v <= 0xffn) return Buffer.from([0xcc, Number(v)]);
+  if (v <= 0xffffn) {
+    const b = Buffer.alloc(3);
+    b[0] = 0xcd;
+    b.writeUInt16BE(Number(v), 1);
+    return b;
+  }
+  if (v <= 0xffffffffn) {
+    const b = Buffer.alloc(5);
+    b[0] = 0xce;
+    b.writeUInt32BE(Number(v), 1);
+    return b;
+  }
+  const b = Buffer.alloc(9);
+  b[0] = 0xcf;
+  b.writeBigUInt64BE(v, 1);
+  return b;
+}
+
+function encodeMsgPackStr(str) {
+  const bytes = Buffer.from(str, "utf8");
+  const len = bytes.length;
+  if (len <= 31) return Buffer.concat([Buffer.from([0xa0 | len]), bytes]);
+  if (len <= 0xff) return Buffer.concat([Buffer.from([0xd9, len]), bytes]);
+  const hdr = Buffer.alloc(3);
+  hdr[0] = 0xda;
+  hdr.writeUInt16BE(len, 1);
+  return Buffer.concat([hdr, bytes]);
+}
+
+function encodeMsgPackBin(buf) {
+  const len = buf.length;
+  if (len <= 0xff) return Buffer.concat([Buffer.from([0xc4, len]), buf]);
+  const hdr = Buffer.alloc(3);
+  hdr[0] = 0xc5;
+  hdr.writeUInt16BE(len, 1);
+  return Buffer.concat([hdr, buf]);
+}
+
+function encodeAlgorandCanonicalMsgPack(val) {
+  if (Buffer.isBuffer(val)) return encodeMsgPackBin(val);
+  if (typeof val === "number" || typeof val === "bigint") return encodeMsgPackUint(val);
+  if (typeof val === "string") return encodeMsgPackStr(val);
+  if (typeof val === "boolean") return Buffer.from([val ? 0xc3 : 0xc2]);
+  if (Array.isArray(val)) {
+    const len = val.length;
+    const hdr = len <= 15 ? Buffer.from([0x90 | len]) : Buffer.from([0xdc, (len >> 8) & 0xff, len & 0xff]);
+    return Buffer.concat([hdr, ...val.map((item) => encodeAlgorandCanonicalMsgPack(item))]);
+  }
+  if (val && typeof val === "object") {
+    const entries = Object.keys(val)
+      .filter((k) => !isAlgorandZeroValue(val[k]))
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const len = entries.length;
+    const hdr = len <= 15 ? Buffer.from([0x80 | len]) : Buffer.from([0xde, (len >> 8) & 0xff, len & 0xff]);
+    const parts = [hdr];
+    for (const k of entries) {
+      parts.push(encodeMsgPackStr(k));
+      parts.push(encodeAlgorandCanonicalMsgPack(val[k]));
+    }
+    return Buffer.concat(parts);
+  }
+  throw new Error(`Unsupported Algorand MsgPack type: ${typeof val}`);
+}
+
+function buildDeterministicAlgorandPayment({
+  multisigAddress,
+  validatorHpPubkeys,
+  threshold = 4,
+  version = 1,
+  destination,
+  amountMicroAlgos,
+  feeMicroAlgos = 1000,
+  firstValid,
+  lastValid,
+  genesisId = "testnet-v1.0",
+  genesisHashBase64,
+  noteUtf8 = "",
+}) {
+  const msigMeta = deriveAlgorandMultisigAddress(validatorHpPubkeys, threshold, version);
+  const sndAddr = multisigAddress ? String(multisigAddress).trim().toUpperCase() : msigMeta.address;
+  if (sndAddr !== msigMeta.address) {
+    throw new Error(`Algorand multisigAddress mismatch: got ${sndAddr}, derived ${msigMeta.address}`);
+  }
+  const rcv32 = decodeAlgorandAddress(destination);
+  const gh32 = Buffer.from(String(genesisHashBase64 || ""), "base64");
+  if (gh32.length !== 32) {
+    throw new Error(`Invalid Algorand genesisHashBase64 length (${gh32.length} bytes, expected 32)`);
+  }
+  const txnObj = {
+    amt: BigInt(amountMicroAlgos),
+    fee: BigInt(feeMicroAlgos),
+    fv: BigInt(firstValid),
+    gen: String(genesisId),
+    gh: gh32,
+    lv: BigInt(lastValid),
+    ...(noteUtf8 ? { note: Buffer.from(String(noteUtf8), "utf8") } : {}),
+    rcv: rcv32,
+    snd: msigMeta.raw32,
+    type: "pay",
+  };
+  const txnMsgpack = encodeAlgorandCanonicalMsgPack(txnObj);
+  const signingBytes = Buffer.concat([Buffer.from("TX", "ascii"), txnMsgpack]);
+  const expectedTxId = base32Encode(sha512_256(signingBytes));
+
+  return {
+    chain: "algorand",
+    signingMode: "raw_digest_hex",
+    multisigAddress: sndAddr,
+    destination: String(destination).trim().toUpperCase(),
+    amountMicroAlgos: BigInt(amountMicroAlgos).toString(),
+    feeMicroAlgos: BigInt(feeMicroAlgos).toString(),
+    firstValid: Number(firstValid),
+    lastValid: Number(lastValid),
+    genesisId: String(genesisId),
+    genesisHashBase64: String(genesisHashBase64),
+    noteUtf8: String(noteUtf8 || ""),
+    version: msigMeta.version,
+    threshold: msigMeta.threshold,
+    validatorPubkeysHex: msigMeta.participantPubkeysHex,
+    digestHex: signingBytes.toString("hex"),
+    txnMsgpackHex: txnMsgpack.toString("hex"),
+    expectedTxId,
+  };
+}
+
+function assembleSignedAlgorandMultisigBlob(algorandSettlement, signatures) {
+  const signingBuf = Buffer.from(String(algorandSettlement.digestHex || ""), "hex");
+  const sigByPubHex = new Map();
+  for (const s of signatures || []) {
+    const pub32 = Buffer.isBuffer(s.pub32)
+      ? s.pub32
+      : s.algorandAddress
+      ? decodeAlgorandAddress(s.algorandAddress)
+      : hpPubkeyToRaw32(s.nodePubkey || s.pubHex);
+    const sigBuf = Buffer.from(String(s.signatureHex || "").trim(), "hex");
+    if (sigBuf.length !== 64) continue;
+    if (!verifyRawEd25519(signingBuf, sigBuf, pub32)) continue;
+    sigByPubHex.set(pub32.toString("hex"), sigBuf);
+  }
+  if (sigByPubHex.size < Number(algorandSettlement.threshold || 1)) {
+    throw new Error(
+      `Insufficient valid Algorand Ed25519 signatures: got ${sigByPubHex.size}, need ${algorandSettlement.threshold}`
+    );
+  }
+
+  const subsig = (algorandSettlement.validatorPubkeysHex || []).map((pkHex) => {
+    const pkBuf = Buffer.from(pkHex, "hex");
+    const sigBuf = sigByPubHex.get(pkHex);
+    return sigBuf ? { pk: pkBuf, s: sigBuf } : { pk: pkBuf };
+  });
+
+  const txnMsgpack = Buffer.from(String(algorandSettlement.txnMsgpackHex || ""), "hex");
+  // Encode canonical 2-key top-level map: { "msig": ..., "txn": <already-canonical msgpack> }
+  const signedBuf = Buffer.concat([
+    Buffer.from([0x82]), // fixmap(2)
+    encodeMsgPackStr("msig"),
+    encodeAlgorandCanonicalMsgPack({
+      subsig,
+      thr: Number(algorandSettlement.threshold),
+      v: Number(algorandSettlement.version || 1),
+    }),
+    encodeMsgPackStr("txn"),
+    txnMsgpack,
+  ]);
+
+  return {
+    signedTxnBytes: signedBuf,
+    signedTxnHex: signedBuf.toString("hex"),
+    signedTxnBase64: signedBuf.toString("base64"),
+    txId: algorandSettlement.expectedTxId,
+    signersUsedCount: sigByPubHex.size,
   };
 }
 
@@ -721,6 +1029,9 @@ module.exports = {
   STELLAR_PUBNET_PASSPHRASE,
   XAHAU_TESTNET_NETWORK_ID,
   XAHAU_MAINNET_NETWORK_ID,
+  XRPL_MAINNET_NETWORK_ID,
+  XRPL_TESTNET_NETWORK_ID,
+  sha512_256,
   hpPubkeyToRaw32,
   hpPrivkeyToSeed32,
   signRawEd25519,
@@ -729,9 +1040,20 @@ module.exports = {
   decodeXahauClassicAddress,
   hpPubkeyToXahauAccountId,
   hpPubkeyToXahauAddress,
+  hpPubkeyToXrplAddress,
+  hpPubkeyToSolanaAddress,
   buildDeterministicXahauPayment,
   buildXahauMultisignSigningPayload,
   assembleSignedXahauMultisignBlob,
+  buildDeterministicXrplPayment,
+  assembleSignedXrplMultisignBlob,
+  encodeAlgorandAddress,
+  decodeAlgorandAddress,
+  hpPubkeyToAlgorandAddress,
+  deriveAlgorandMultisigAddress,
+  encodeAlgorandCanonicalMsgPack,
+  buildDeterministicAlgorandPayment,
+  assembleSignedAlgorandMultisigBlob,
   crc16Xmodem,
   encodeStellarStrKey,
   decodeStellarStrKey,

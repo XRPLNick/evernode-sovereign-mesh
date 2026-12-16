@@ -9,7 +9,20 @@
 
 const HEX32_0X_RE = /^0x[0-9a-f]{64}$/i;
 
-const BUILTIN_CHAIN_IDS = ["bitcoin", "ethereum", "cardano", "stellar", "midnight", "xahau"];
+const BUILTIN_CHAIN_IDS = [
+  "bitcoin",
+  "ethereum",
+  "cardano",
+  "stellar",
+  "midnight",
+  "xahau",
+  "xrpl",
+  "litecoin",
+  "dogecoin",
+  "algorand",
+  "solana",
+  "zcash",
+];
 
 const registry = new Map();
 
@@ -161,6 +174,7 @@ const BUILTIN_SPECS = [
         artifactHash: String(c?.artifactHash || ""),
         certificateHash: String(c?.certificateHash || ""),
         signerCount: c?.signerCount ?? null,
+        localDaemon: Boolean(c?.localDaemon),
         proofMethod: String(c?.proofMethod || "mithril-v0.13.9-spo-stm-genesis-vk"),
       };
     },
@@ -217,6 +231,7 @@ const BUILTIN_SPECS = [
         hash: String(c?.hash || ""),
         ledgerVersion: Number(c?.ledgerVersion || 0),
         quorumSources: Number(c?.quorumSources || 0),
+        localDaemon: Boolean(c?.localDaemon),
         proofMethod: String(c?.proofMethod || "stellar-xdr-sha256+multi-validator-quorum"),
       };
     },
@@ -264,6 +279,7 @@ const BUILTIN_SPECS = [
         finalizedHash: String(c?.finalizedHash || ""),
         stateRoot: String(c?.stateRoot || ""),
         quorumSources: Number(c?.quorumSources || 0),
+        localDaemon: Boolean(c?.localDaemon),
         proofMethod: String(c?.proofMethod || "substrate-scale-blake2b256-finality"),
       };
     },
@@ -310,6 +326,7 @@ const BUILTIN_SPECS = [
         ledgerIndex: Number(c?.ledgerIndex || 0),
         ledgerHash: String(c?.ledgerHash || ""),
         quorumSources: Number(c?.quorumSources || 0),
+        localDaemon: Boolean(c?.localDaemon),
         proofMethod: String(c?.proofMethod || "xahau-unl-validated-ledger-quorum"),
       };
     },
@@ -336,6 +353,303 @@ const BUILTIN_SPECS = [
         ledgerHash: String(sorted[0].data.ledgerHash || ""),
         spreadLedgers: spread,
         proofMethod: sorted[0].data.proofMethod || "xahau-unl-validated-ledger-quorum",
+        signers: reports.map((r) => r.nodePubkey).sort(),
+      };
+    },
+  },
+  {
+    id: "xrpl",
+    title: "XRP Ledger",
+    icon: "✕",
+    requiresDaemon: null,
+    defaultNetwork: "mainnet",
+    defaultProofMethod: "xrpl-unl-validated-ledger-quorum",
+    trustSummary:
+      "Local rippled P2P tracking node (online_delete=256) or independent XRPL Foundation/Ripple validated UNL ledger quorum",
+    compact(c) {
+      return {
+        verified: Boolean(c?.verified),
+        network: String(c?.network || "mainnet"),
+        ledgerIndex: Number(c?.ledgerIndex || 0),
+        ledgerHash: String(c?.ledgerHash || ""),
+        transactionHash: String(c?.transactionHash || ""),
+        quorumSources: Number(c?.quorumSources || 0),
+        localDaemon: Boolean(c?.localDaemon),
+        proofMethod: String(c?.proofMethod || "xrpl-unl-validated-ledger-quorum"),
+      };
+    },
+    evaluateQuorum(reports, required) {
+      if (reports.length < required) {
+        return {
+          quorumVerified: false,
+          verifyingNodes: reports.length,
+          requiredNodes: required,
+          signers: reports.map((r) => r.nodePubkey).sort(),
+        };
+      }
+      const sorted = reports
+        .slice()
+        .sort((a, b) => Number(b.data.ledgerIndex || 0) - Number(a.data.ledgerIndex || 0) || a.nodePubkey.localeCompare(b.nodePubkey));
+      const spread = Number(sorted[0].data.ledgerIndex || 0) - Number(sorted[sorted.length - 1].data.ledgerIndex || 0);
+      const conflict = hasHeightHashConflict(sorted, "ledgerIndex", "ledgerHash");
+      return {
+        quorumVerified: spread <= 10 && !conflict,
+        verifyingNodes: reports.length,
+        requiredNodes: required,
+        network: sorted[0].data.network || "mainnet",
+        ledgerIndex: Number(sorted[0].data.ledgerIndex || 0),
+        ledgerHash: String(sorted[0].data.ledgerHash || ""),
+        spreadLedgers: spread,
+        proofMethod: sorted[0].data.proofMethod || "xrpl-unl-validated-ledger-quorum",
+        signers: reports.map((r) => r.nodePubkey).sort(),
+      };
+    },
+  },
+  {
+    id: "litecoin",
+    title: "Litecoin",
+    icon: "Ł",
+    requiresDaemon: null,
+    defaultNetwork: "mainnet",
+    defaultProofMethod: "litecoin-direct-p2p-scrypt-pow",
+    trustSummary:
+      "Local litecoind (-prune=550) OR direct raw TCP P2P getheaders across DNS-seeded Litecoin peers with local scrypt(1024,1,1) PoW verification",
+    compact(c) {
+      return {
+        verified: Boolean(c?.verified),
+        network: String(c?.network || "mainnet"),
+        height: Number(c?.height || 0),
+        bestHash: String(c?.bestHash || ""),
+        powHash: String(c?.powHash || ""),
+        p2pPeers: Number(c?.p2pPeers || 0),
+        powValid: Boolean(c?.powValid),
+        localDaemon: Boolean(c?.localDaemon),
+        proofMethod: String(c?.proofMethod || "litecoin-direct-p2p-scrypt-pow"),
+      };
+    },
+    evaluateQuorum(reports, required) {
+      if (reports.length < required) {
+        return {
+          quorumVerified: false,
+          verifyingNodes: reports.length,
+          requiredNodes: required,
+          signers: reports.map((r) => r.nodePubkey).sort(),
+        };
+      }
+      const sorted = reports
+        .slice()
+        .sort((a, b) => Number(b.data.height || 0) - Number(a.data.height || 0) || a.nodePubkey.localeCompare(b.nodePubkey));
+      const spread = Number(sorted[0].data.height || 0) - Number(sorted[sorted.length - 1].data.height || 0);
+      const conflict = hasHeightHashConflict(sorted, "height", "bestHash");
+      const ok = spread <= 6 && !conflict && sorted.every((r) => Boolean(r.data.powValid));
+      return {
+        quorumVerified: ok,
+        verifyingNodes: reports.length,
+        requiredNodes: required,
+        network: sorted[0].data.network || "mainnet",
+        height: Number(sorted[0].data.height || 0),
+        bestHash: String(sorted[0].data.bestHash || ""),
+        spreadBlocks: spread,
+        proofMethod: sorted[0].data.proofMethod || "litecoin-direct-p2p-scrypt-pow",
+        signers: reports.map((r) => r.nodePubkey).sort(),
+      };
+    },
+  },
+  {
+    id: "dogecoin",
+    title: "Dogecoin",
+    icon: "Ð",
+    requiresDaemon: null,
+    defaultNetwork: "mainnet",
+    defaultProofMethod: "dogecoin-direct-p2p-auxpow-scrypt",
+    trustSummary:
+      "Local dogecoind (-prune=2200) OR direct raw TCP P2P getheaders across DNS-seeded Dogecoin peers verifying AuxPoW parent coinbase Merkle branch + parent scrypt(1024,1,1) PoW",
+    compact(c) {
+      return {
+        verified: Boolean(c?.verified),
+        network: String(c?.network || "mainnet"),
+        height: Number(c?.height || 0),
+        bestHash: String(c?.bestHash || ""),
+        powHash: String(c?.powHash || ""),
+        p2pPeers: Number(c?.p2pPeers || 0),
+        powValid: Boolean(c?.powValid),
+        auxPowValid: Boolean(c?.auxPowValid ?? c?.powValid),
+        localDaemon: Boolean(c?.localDaemon),
+        proofMethod: String(c?.proofMethod || "dogecoin-direct-p2p-auxpow-scrypt"),
+      };
+    },
+    evaluateQuorum(reports, required) {
+      if (reports.length < required) {
+        return {
+          quorumVerified: false,
+          verifyingNodes: reports.length,
+          requiredNodes: required,
+          signers: reports.map((r) => r.nodePubkey).sort(),
+        };
+      }
+      const sorted = reports
+        .slice()
+        .sort((a, b) => Number(b.data.height || 0) - Number(a.data.height || 0) || a.nodePubkey.localeCompare(b.nodePubkey));
+      const spread = Number(sorted[0].data.height || 0) - Number(sorted[sorted.length - 1].data.height || 0);
+      const conflict = hasHeightHashConflict(sorted, "height", "bestHash");
+      const ok = spread <= 10 && !conflict && sorted.every((r) => Boolean(r.data.powValid));
+      return {
+        quorumVerified: ok,
+        verifyingNodes: reports.length,
+        requiredNodes: required,
+        network: sorted[0].data.network || "mainnet",
+        height: Number(sorted[0].data.height || 0),
+        bestHash: String(sorted[0].data.bestHash || ""),
+        spreadBlocks: spread,
+        proofMethod: sorted[0].data.proofMethod || "dogecoin-direct-p2p-auxpow-scrypt",
+        signers: reports.map((r) => r.nodePubkey).sort(),
+      };
+    },
+  },
+  {
+    id: "algorand",
+    title: "Algorand",
+    icon: "Ⱥ",
+    requiresDaemon: null,
+    defaultNetwork: "mainnet",
+    defaultProofMethod: "algorand-multi-node-round+stateproof-anchor",
+    trustSummary:
+      "Local non-archival algod Fast-Catchup daemon or multi-provider Algorand Mainnet round, block seed & State Proof anchor verification",
+    compact(c) {
+      return {
+        verified: Boolean(c?.verified),
+        network: String(c?.network || "mainnet"),
+        round: Number(c?.round || 0),
+        blockHash: String(c?.blockHash || ""),
+        latestStateProofRound: Number(c?.latestStateProofRound || 0),
+        quorumSources: Number(c?.quorumSources || 0),
+        localDaemon: Boolean(c?.localDaemon),
+        proofMethod: String(c?.proofMethod || "algorand-multi-node-round+stateproof-anchor"),
+      };
+    },
+    evaluateQuorum(reports, required) {
+      if (reports.length < required) {
+        return {
+          quorumVerified: false,
+          verifyingNodes: reports.length,
+          requiredNodes: required,
+          signers: reports.map((r) => r.nodePubkey).sort(),
+        };
+      }
+      const sorted = reports
+        .slice()
+        .sort((a, b) => Number(b.data.round || 0) - Number(a.data.round || 0) || a.nodePubkey.localeCompare(b.nodePubkey));
+      const spread = Number(sorted[0].data.round || 0) - Number(sorted[sorted.length - 1].data.round || 0);
+      const conflict = hasHeightHashConflict(sorted, "round", "blockHash");
+      return {
+        quorumVerified: spread <= 15 && !conflict,
+        verifyingNodes: reports.length,
+        requiredNodes: required,
+        network: sorted[0].data.network || "mainnet",
+        round: Number(sorted[0].data.round || 0),
+        blockHash: String(sorted[0].data.blockHash || ""),
+        spreadRounds: spread,
+        proofMethod: sorted[0].data.proofMethod || "algorand-multi-node-round+stateproof-anchor",
+        signers: reports.map((r) => r.nodePubkey).sort(),
+      };
+    },
+  },
+  {
+    id: "solana",
+    title: "Solana",
+    icon: "◎",
+    requiresDaemon: null,
+    defaultNetwork: "mainnet-beta",
+    defaultProofMethod: "solana-multi-rpc-finalized-bankhash-quorum",
+    trustSummary:
+      "Multi-provider Solana finalized (>=2/3 supermajority rooted) slot & blockhash cross-verification (light quorum; full agave validator cannot fit in Sashimono containers)",
+    compact(c) {
+      return {
+        verified: Boolean(c?.verified),
+        network: String(c?.network || "mainnet-beta"),
+        slot: Number(c?.slot || 0),
+        blockHeight: Number(c?.blockHeight || 0),
+        epoch: Number(c?.epoch || 0),
+        blockHash: String(c?.blockHash || ""),
+        quorumSources: Number(c?.quorumSources || 0),
+        localDaemon: false,
+        proofMethod: String(c?.proofMethod || "solana-multi-rpc-finalized-bankhash-quorum"),
+      };
+    },
+    evaluateQuorum(reports, required) {
+      if (reports.length < required) {
+        return {
+          quorumVerified: false,
+          verifyingNodes: reports.length,
+          requiredNodes: required,
+          signers: reports.map((r) => r.nodePubkey).sort(),
+        };
+      }
+      const sorted = reports
+        .slice()
+        .sort((a, b) => Number(b.data.slot || 0) - Number(a.data.slot || 0) || a.nodePubkey.localeCompare(b.nodePubkey));
+      const spread = Number(sorted[0].data.slot || 0) - Number(sorted[sorted.length - 1].data.slot || 0);
+      const conflict = hasHeightHashConflict(sorted, "slot", "blockHash");
+      return {
+        quorumVerified: spread <= 64 && !conflict,
+        verifyingNodes: reports.length,
+        requiredNodes: required,
+        network: sorted[0].data.network || "mainnet-beta",
+        slot: Number(sorted[0].data.slot || 0),
+        blockHeight: Number(sorted[0].data.blockHeight || 0),
+        blockHash: String(sorted[0].data.blockHash || ""),
+        spreadSlots: spread,
+        proofMethod: sorted[0].data.proofMethod || "solana-multi-rpc-finalized-bankhash-quorum",
+        signers: reports.map((r) => r.nodePubkey).sort(),
+      };
+    },
+  },
+  {
+    id: "zcash",
+    title: "Zcash",
+    icon: "ⓩ",
+    requiresDaemon: null,
+    defaultNetwork: "mainnet",
+    defaultProofMethod: "zcash-equihash-200-9-pow+commitment-root",
+    trustSummary:
+      "Local 1,487-byte Equihash (n=200, k=9) Wagner binary-tree ZcashPoW Blake2b collision proof + compact nBits PoW & finalSaplingRoot shielded commitment verification",
+    compact(c) {
+      return {
+        verified: Boolean(c?.verified),
+        network: String(c?.network || "mainnet"),
+        height: Number(c?.height || 0),
+        blockHash: String(c?.blockHash || ""),
+        finalSaplingRoot: String(c?.finalSaplingRoot || ""),
+        powValid: Boolean(c?.powValid),
+        localDaemon: Boolean(c?.localDaemon),
+        proofMethod: String(c?.proofMethod || "zcash-equihash-200-9-pow+commitment-root"),
+      };
+    },
+    evaluateQuorum(reports, required) {
+      if (reports.length < required) {
+        return {
+          quorumVerified: false,
+          verifyingNodes: reports.length,
+          requiredNodes: required,
+          signers: reports.map((r) => r.nodePubkey).sort(),
+        };
+      }
+      const sorted = reports
+        .slice()
+        .sort((a, b) => Number(b.data.height || 0) - Number(a.data.height || 0) || a.nodePubkey.localeCompare(b.nodePubkey));
+      const spread = Number(sorted[0].data.height || 0) - Number(sorted[sorted.length - 1].data.height || 0);
+      const conflict = hasHeightHashConflict(sorted, "height", "blockHash");
+      const ok = spread <= 6 && !conflict && sorted.every((r) => Boolean(r.data.powValid));
+      return {
+        quorumVerified: ok,
+        verifyingNodes: reports.length,
+        requiredNodes: required,
+        network: sorted[0].data.network || "mainnet",
+        height: Number(sorted[0].data.height || 0),
+        blockHash: String(sorted[0].data.blockHash || ""),
+        finalSaplingRoot: String(sorted[0].data.finalSaplingRoot || ""),
+        spreadBlocks: spread,
+        proofMethod: sorted[0].data.proofMethod || "zcash-equihash-200-9-pow+commitment-root",
         signers: reports.map((r) => r.nodePubkey).sort(),
       };
     },
