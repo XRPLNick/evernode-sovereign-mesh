@@ -1,9 +1,10 @@
 {
   "name": "evernode-sovereign-mesh",
-  "version": "2.0.0",
+  "version": "3.1.0",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
-  "description": "Modular Programmable Multichain BFT Platform on Evernode — independently validating Bitcoin, Ethereum (Helios), Cardano (Mithril), Stellar, Midnight, and Xahau networks on demand",
+  "description": "Programmable multichain HotPocket BFT networks on Evernode — independently validating 12 blockchains (Bitcoin Core v32.1, Ethereum Helios, Cardano Mithril, Stellar, Midnight, Xahau, XRPL, Litecoin, Dogecoin, Algorand, Solana, Zcash) with native M-of-N MultiSig settlement",
   "bin": {
     "sovereign-mesh": "./cli/sovereign-mesh.mjs"
   },
