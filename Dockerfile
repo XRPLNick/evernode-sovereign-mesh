@@ -1,34 +1,40 @@
-# Evernode Sovereign Mesh v2.0 — Modular Programmable Multi-Chain BFT Platform
+# Evernode Sovereign Mesh v3.1 — Modular Programmable Multi-Chain BFT Platform
 #
 # Co-locates inside every Evernode Sashimono container (daemons started ONLY for chains enabled in mesh.json):
 #   1. Evernode HotPocket Core (hpcore, hpfs, hpws) for N-node BFT consensus + encrypted NPL
-#   2. Official Bitcoin Core v28.1 (bitcoind + bitcoin-cli) for real P2P PoW + UTXO validation
-#   3. Official a16z Ethereum Helios v0.12.2 Rust Light Client (BLS12-381 Sync Committee + MPT eth_getProof)
+#   2. Official Bitcoin Core v32.1 (bitcoind + bitcoin-cli) for real P2P PoW + UTXO validation
+#   3. Official a16z Ethereum Helios v0.12.2 Rust Light Client (portable baseline x86-64 BLS12-381 + MPT eth_getProof)
 #   4. Official IOG Cardano Mithril Client (mithril-client) for live SPO STM certificate verification
-#   5. Cryptographic Stellar XDR SHA-256, Midnight SCALE Blake2b-256, & Xahau UNL Quorum verifiers
+#   5. Cryptographic verifiers across 12 chains (Bitcoin, Ethereum, Cardano, Stellar, Midnight, Xahau,
+#      XRP Ledger, Litecoin, Dogecoin, Algorand, Solana, Zcash)
 #   6. Modular SDK, Pluggable Chain Adapters, Custom App Runtime & Live "Consensus X-Ray" Web Dashboard
 
 ARG SASHIMONO_IMAGE=docker.io/evernode/sashimono:hp.latest-ubt.20.04-njs.20
-ARG BITCOIN_IMAGE=docker.io/bitcoin/bitcoin:28.1
+ARG BITCOIN_VERSION=32.1
+ARG BITCOIN_SHA256=61545c17c3120fb7412f896d248b11993af04ec8817aad3649c55b2afb044963
 ARG MITHRIL_IMAGE=ghcr.io/input-output-hk/mithril-client:latest
 ARG HELIOS_VERSION=0.12.2
 ARG HELIOS_SHA256=1fd773576b54040cd2c6e28d1f5b4103b0bbc22fffe77344ffea8fe9b8f108d8
-ARG BUILD_PORTABLE_HELIOS=false
+ARG BUILD_PORTABLE_HELIOS=true
 
 FROM ${SASHIMONO_IMAGE} AS sashimono
-FROM ${BITCOIN_IMAGE} AS bitcoin
 FROM ${MITHRIL_IMAGE} AS mithril
 
-# Optional baseline x86-64 Helios builder (prevents SIGILL on older non-AVX2/BMI2 Evernode host CPUs)
-FROM docker.io/library/rust:1.85-bookworm AS helios-builder
+# Universal baseline x86-64 Helios builder (prevents SIGILL on non-ADX/non-AVX2/non-BMI2 Evernode host CPUs)
+FROM docker.io/library/rust:1-bookworm AS helios-builder
 ARG HELIOS_VERSION=0.12.2
 ARG HELIOS_SHA256=1fd773576b54040cd2c6e28d1f5b4103b0bbc22fffe77344ffea8fe9b8f108d8
-ARG BUILD_PORTABLE_HELIOS=false
+ARG BUILD_PORTABLE_HELIOS=true
 RUN set -e; \
     if [ "${BUILD_PORTABLE_HELIOS}" = "true" ]; then \
-      apt-get update && apt-get install -y --no-install-recommends git pkg-config libssl-dev clang && rm -rf /var/lib/apt/lists/*; \
+      apt-get update && apt-get install -y --no-install-recommends git pkg-config libssl-dev clang cmake make perl && rm -rf /var/lib/apt/lists/*; \
       git clone --depth 1 --branch "${HELIOS_VERSION}" https://github.com/a16z/helios.git /src/helios; \
-      cd /src/helios && RUSTFLAGS="-C target-cpu=x86-64 -C target-feature=-avx,-avx2,-bmi1,-bmi2" cargo build --release --locked --bin helios; \
+      cd /src/helios && \
+      BLST_PORTABLE=1 \
+      CFLAGS="-D__BLST_PORTABLE__ -march=x86-64 -mtune=generic" \
+      CXXFLAGS="-D__BLST_PORTABLE__ -march=x86-64 -mtune=generic" \
+      RUSTFLAGS="-C target-cpu=x86-64 -C target-feature=-avx,-avx2,-bmi1,-bmi2,-adx,-ssse3" \
+      cargo build --release --locked -p helios-cli --bin helios; \
       install -m 0755 /src/helios/target/release/helios /usr/local/bin/helios; \
     else \
       curl -fsSL "https://github.com/a16z/helios/releases/download/${HELIOS_VERSION}/helios_linux_amd64.tar.gz" -o /tmp/helios.tar.gz; \
@@ -52,14 +58,16 @@ RUN npm install --omit=dev --no-audit --no-fund && chmod -R a+rX /opt/sovereign-
 
 FROM docker.io/library/debian:trixie-slim AS runtime
 
+ARG BITCOIN_VERSION=32.1
+ARG BITCOIN_SHA256=61545c17c3120fb7412f896d248b11993af04ec8817aad3649c55b2afb044963
 ARG HELIOS_VERSION=0.12.2
 ARG HELIOS_SHA256=1fd773576b54040cd2c6e28d1f5b4103b0bbc22fffe77344ffea8fe9b8f108d8
 
 LABEL org.opencontainers.image.title="evernode-sovereign-mesh" \
-      org.opencontainers.image.description="Modular Programmable HotPocket BFT Multi-Chain Platform with Bitcoin Core, Ethereum Helios v0.12.2, Cardano Mithril, Stellar, Midnight, and Xahau adapters on Evernode" \
+      org.opencontainers.image.description="Modular Programmable HotPocket BFT Multi-Chain Platform with Bitcoin Core v32.1, Portable Ethereum Helios v0.12.2, Cardano Mithril, and 12 Blockchain Adapters on Evernode" \
       org.opencontainers.image.source="https://github.com/XRPLNick/evernode-sovereign-mesh" \
       org.opencontainers.image.licenses="Apache-2.0" \
-      org.opencontainers.image.version="2.0.0"
+      org.opencontainers.image.version="3.1.0"
 
 ENV DEBIAN_FRONTEND=noninteractive \
     BITCOIN_NETWORK=signet \
@@ -89,14 +97,19 @@ COPY --from=sashimono /lib/x86_64-linux-gnu/libfuse3.so.3.9.0 /usr/local/lib/hot
 RUN ln -sf libfuse3.so.3.9.0 /usr/local/lib/hotpocket/libfuse3.so.3 && \
     echo "/usr/local/lib/hotpocket" > /etc/ld.so.conf.d/hotpocket.conf && ldconfig
 
-# 2. Official Bitcoin Core v28.1 (bitcoind + bitcoin-cli)
-COPY --from=bitcoin /opt/bitcoin-28.1/bin/bitcoind /usr/local/bin/bitcoind
-COPY --from=bitcoin /opt/bitcoin-28.1/bin/bitcoin-cli /usr/local/bin/bitcoin-cli
+# 2. Official Bitcoin Core v32.1 (SHA-256 verified bitcoind + bitcoin-cli from bitcoincore.org)
+RUN set -e; \
+    curl -fsSL "https://bitcoincore.org/bin/bitcoin-core-${BITCOIN_VERSION}/bitcoin-${BITCOIN_VERSION}-x86_64-linux-gnu.tar.gz" -o /tmp/bitcoin.tar.gz; \
+    echo "${BITCOIN_SHA256}  /tmp/bitcoin.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/bitcoin.tar.gz -C /tmp; \
+    install -m 0755 "/tmp/bitcoin-${BITCOIN_VERSION}/bin/bitcoind" /usr/local/bin/bitcoind; \
+    install -m 0755 "/tmp/bitcoin-${BITCOIN_VERSION}/bin/bitcoin-cli" /usr/local/bin/bitcoin-cli; \
+    rm -rf /tmp/bitcoin.tar.gz "/tmp/bitcoin-${BITCOIN_VERSION}"
 
 # 3. Official IOG Cardano Mithril Client (statically linked)
 COPY --from=mithril /app/bin/mithril-client /usr/local/bin/mithril-client
 
-# 4. Official a16z Ethereum Helios v0.12.2 Rust Light Client (portable x86-64 when BUILD_PORTABLE_HELIOS=true)
+# 4. Official a16z Ethereum Helios v0.12.2 Rust Light Client (portable baseline x86-64)
 COPY --from=helios-builder /usr/local/bin/helios /usr/local/bin/helios
 
 # 5. Modular SDK, Pluggable Adapters, Reference Examples, Contract, Supervisor & Live Consensus X-Ray Dashboard
@@ -125,6 +138,7 @@ RUN set -e; \
       echo "Checking ldd $bin"; \
       ldd "$bin" | grep -q "not found" && { ldd "$bin"; exit 1; } || true; \
     done; \
+    /usr/local/bin/bitcoind --version | head -n 1 | grep -F "v${BITCOIN_VERSION}"; \
     /usr/local/bin/mithril-client --version; \
     /usr/local/bin/helios --version
 

@@ -39,7 +39,7 @@ export function sha256File(filePath) {
 }
 
 /**
- * Phase 1.1 — Bitcoin Core v28.1 pruned daemon spec (Signet, Testnet4, or Mainnet).
+ * Phase 1.1 — Bitcoin Core v32.1 pruned daemon spec (Signet, Testnet4, or Mainnet).
  */
 export function buildBitcoindDaemonSpec({
   binPath,
@@ -88,7 +88,7 @@ export function buildBitcoindDaemonSpec({
 }
 
 /**
- * Bitcoin Core v28.1 AssumeUTXO snapshot verifier & loader (`loadtxoutset`).
+ * Bitcoin Core v32.1 AssumeUTXO snapshot verifier & loader (`loadtxoutset`).
  * Verifies exact SHA-256 of the operator-staged snapshot before invoking Bitcoin Core's native
  * hardcoded-hash `loadtxoutset` RPC, allowing Mainnet tip validation in ~20m while Genesis history
  * validates in the background.

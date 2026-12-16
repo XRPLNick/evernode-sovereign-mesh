@@ -4,8 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (e.g. v2.2.0)"
-        default: "v2.2.0"
+        description: "Release tag to publish (e.g. v3.1.0)"
+        default: "v3.1.0"
         required: true
 
 permissions:
@@ -48,7 +48,7 @@ jobs:
           sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
           cat "${ARCHIVE}.sha256"
 
-      - name: Verify binaries run as UID 10000 inside official Evernode Ubuntu 20.04 base image
+      - name: Verify binaries run as UID 10000 inside official Evernode Ubuntu 20.04 base image and on baseline x86-64 (zero AVX2/BMI2/ADX SIGILL)
         env:
           TAG: ${{ inputs.tag }}
         run: |
@@ -56,11 +56,16 @@ jobs:
           mkdir -p /tmp/verify-bins
           tar -xzf "sovereign-mesh-linux-amd64-bins-${TAG}.tar.gz" -C /tmp/verify-bins
           docker run --rm --user 10000:0 -e HOME=/tmp --entrypoint /bin/bash -v /tmp/verify-bins:/bins:ro evernode/sashimono:hp.latest-ubt.20.04-njs.20 -c '
-            /bins/bitcoind --version | head -n 1
-            /bins/bitcoin-cli --version | head -n 1
+            set -e
+            /bins/bitcoind --version | head -n 1 | tee /dev/stderr | grep -F "v32.1"
+            /bins/bitcoin-cli --version | head -n 1 | tee /dev/stderr | grep -F "v32.1"
             /bins/helios --version
             /bins/mithril-client --version
           '
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user
+          echo "Verifying portable baseline x86-64 execution under qemu-x86_64 -cpu qemu64 (no AVX/AVX2/BMI1/BMI2/ADX/SSSE3)..."
+          qemu-x86_64 -cpu qemu64 /tmp/verify-bins/helios-libs/ld-linux-x86-64.so.2 --library-path /tmp/verify-bins/helios-libs /tmp/verify-bins/helios.elf --version
+          qemu-x86_64 -cpu qemu64 /tmp/verify-bins/helios-libs/ld-linux-x86-64.so.2 --library-path /tmp/verify-bins/helios-libs /tmp/verify-bins/helios.elf ethereum --help | head -n 5
 
       - name: Upload release assets
         env:

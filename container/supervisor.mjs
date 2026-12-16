@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 /**
- * Evernode Sovereign Mesh v2.0 — Programmable Multi-Chain Node Supervisor & Cluster Gateway
+ * Evernode Sovereign Mesh v3.1 — Programmable Multi-Chain Node Supervisor & Cluster Gateway
  *
  * Runs inside each Evernode Sashimono (or local Podman/Docker) container and manages:
  *   1. Declarative `mesh.json` + custom `defineMeshApp` bundle loading (via env or signed /mesh/bootstrap)
  *   2. Selective local L1 daemons (ONLY started for chains enabled in `mesh.json`):
- *        - `bitcoind` v28.1 (-prune=550) when "bitcoin" is enabled
- *        - `helios` v0.12.2 (BLS12-381 Sync Committee + MPT eth_getProof) when "ethereum" is enabled
- *   3. Selective cryptographic verifiers for active chains (Bitcoin, Ethereum, Cardano Mithril, Stellar, Midnight, Xahau)
+ *        - `bitcoind` v32.1 (-prune=550) when "bitcoin" is enabled
+ *        - `helios` v0.12.2 (portable baseline x86-64 BLS12-381 Sync Committee + MPT eth_getProof) when "ethereum" is enabled
+ *   3. Selective cryptographic verifiers across 12 built-in blockchains (Bitcoin, Ethereum, Cardano Mithril,
+ *      Stellar, Midnight, Xahau, XRP Ledger, Litecoin, Dogecoin, Algorand, Solana, Zcash)
  *   4. `hpcore` HotPocket BFT consensus + encrypted NPL mesh
  *   5. HTTP + Consensus X-Ray Gateway (/health, /api/status, /metrics, /mesh/bootstrap,
  *      /mesh/sign-intent, /api/coordinate, /mesh/sign-app-call, /api/app-call)
@@ -663,7 +664,7 @@ async function main() {
   let validatorPaused = false;
   const lifecycleNonces = new Set();
 
-  // 1. Selective Bitcoin Core v28.1 P2P validating node (Signet, Testnet4, or Mainnet pruned + AssumeUTXO)
+  // 1. Selective Bitcoin Core v32.1 P2P validating node (Signet, Testnet4, or Mainnet pruned + AssumeUTXO)
   const bitcoindProc = new ManagedProcess("bitcoind", () => {
     if (!meshConfig.chains.includes("bitcoin")) return null;
     const bitcoindBin = resolveMeshBinary("bitcoind");
@@ -1173,7 +1174,7 @@ async function main() {
 
     return {
       service: "evernode-sovereign-mesh",
-      version: "3.0.0",
+      version: "3.1.0",
       externalHpcore: EXTERNAL_HPCORE,
       nodeLabel: NODE_LABEL,
       nodePublicKey,

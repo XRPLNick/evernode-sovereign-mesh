@@ -47,12 +47,13 @@ const BUILTIN_SPECS = [
     icon: "₿",
     requiresDaemon: "bitcoind",
     defaultNetwork: "signet",
-    defaultProofMethod: "bitcoind-v28.1-p2p+double-sha256-pow",
-    trustSummary: "Local bitcoind v28.1 pruned P2P node + 80-byte raw header double-SHA256 & compact nBits PoW verification",
+    defaultProofMethod: "bitcoind-v32.1-p2p+double-sha256-pow",
+    trustSummary: "Local bitcoind v32.1 pruned P2P node + 80-byte raw header double-SHA256 & compact nBits PoW verification",
     compact(c) {
       return {
         verified: Boolean(c?.verified),
         network: String(c?.network || "signet"),
+        daemonSubversion: c?.daemonSubversion ? String(c.daemonSubversion) : undefined,
         height: Number(c?.height || 0),
         headers: Number(c?.headers || 0),
         bestHash: String(c?.bestHash || ""),
@@ -61,7 +62,7 @@ const BUILTIN_SPECS = [
         fullySynced: c?.fullySynced !== undefined ? Boolean(c.fullySynced) : undefined,
         assumeValidDisabled: c?.assumeValidDisabled !== undefined ? Boolean(c.assumeValidDisabled) : undefined,
         blockSyncPct: c?.blockSyncPct !== undefined ? Number(c.blockSyncPct) : undefined,
-        proofMethod: String(c?.proofMethod || "bitcoind-v28.1-p2p+double-sha256-pow"),
+        proofMethod: String(c?.proofMethod || "bitcoind-v32.1-p2p+double-sha256-pow"),
       };
     },
     evaluateQuorum(reports, required) {
@@ -84,11 +85,12 @@ const BUILTIN_SPECS = [
         verifyingNodes: reports.length,
         requiredNodes: required,
         network: sorted[0].data.network || "signet",
+        daemonSubversion: sorted[0].data.daemonSubversion || undefined,
         height: Number(sorted[0].data.height || 0),
         headers: Number(sorted[0].data.headers || 0),
         bestHash: String(sorted[0].data.bestHash || ""),
         spreadHeaders: spread,
-        proofMethod: sorted[0].data.proofMethod || "bitcoind-v28.1-p2p+double-sha256-pow",
+        proofMethod: sorted[0].data.proofMethod || "bitcoind-v32.1-p2p+double-sha256-pow",
         signers: reports.map((r) => r.nodePubkey).sort(),
       };
     },

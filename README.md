@@ -28,7 +28,7 @@ Choose your blockchains, validator count, BFT consensus threshold, host security
 
 | Adapter ID | Phase | Local Cryptographic Verification Engine Inside Every Validator | Local Daemon / P2P Mode |
 | :--- | :-: | :--- | :--- |
-| **`bitcoin`** | P1 | Upstream **Bitcoin Core `bitcoind` v28.1** (`-prune=550`, Signet/Testnet4/**Mainnet** + **`AssumeUTXO` `loadtxoutset`**) + 80-byte raw header double-SHA256 & `nBits` PoW + `gettxoutproof` | `bitcoind` (`127.0.0.1:38332`) |
+| **`bitcoin`** | P1 | Upstream **Bitcoin Core `bitcoind` v32.1** (`-prune=550`, Signet/Testnet4/**Mainnet** + **`AssumeUTXO` `loadtxoutset`**) + 80-byte raw header double-SHA256 & `nBits` PoW + `gettxoutproof` | `bitcoind` (`127.0.0.1:38332`) |
 | **`ethereum`** | P1 | Baseline `x86-64` **`a16z/helios` v0.12.2** Rust light client (no AVX2 `SIGILL`) verifying **Beacon BLS12-381 Sync Committee** + **`eth_getProof` MPT** + **automatic multi-Execution-RPC failover** | `helios` (`127.0.0.1:18545`) |
 | **`cardano`** | P1 | Upstream **IOG `mithril-client` v0.13.9** SPO STM Genesis-VK verification + direct Ouroboros P2P relay probe (`cardano-node` relay supported strictly on `--mode pinned` `>=16 GB / >=200 GB` hosts) | `mithril-client` / pinned `cardano-node` |
 | **`stellar`** | P1 | **Local-First `stellar-core` SQLite SCP watcher** (`127.0.0.1:11626`, `CATCHUP_RECENT=0`) + multi-validator raw binary XDR `LedgerHeader` SHA-256 fallback + native `M-of-N` XDR MultiSig | `stellar-core` or XDR quorum |

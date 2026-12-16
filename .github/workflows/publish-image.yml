@@ -3,6 +3,8 @@ name: Build and Publish Evernode Sovereign Mesh Image
 on:
   push:
     branches: ["main"]
+  pull_request:
+    branches: ["main"]
   workflow_dispatch:
 
 permissions:
@@ -21,6 +23,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Install CLI, contract, and container dependencies
+        run: |
+          npm --prefix cli ci --no-audit --no-fund
+          npm --prefix contract ci --no-audit --no-fund
+          npm --prefix container ci --no-audit --no-fund
       - name: Run cryptographic, SDK, adapter, settlement & HotPocket BFT contract unit tests
         run: node --test tests/*.test.mjs
       - name: Syntax check SDK, adapters, container, contract, CLI, scripts & examples
@@ -36,9 +43,12 @@ jobs:
           node cli/sovereign-mesh.mjs validate --config examples/flagship-5chain/mesh.json
           node cli/sovereign-mesh.mjs validate --config examples/eth-midnight-guard/mesh.json
           node cli/sovereign-mesh.mjs validate --config examples/btc-xahau-stellar-bridge/mesh.json
+          node cli/sovereign-mesh.mjs validate --config examples/phase2-multichain-expansion/mesh.json
+          node cli/sovereign-mesh.mjs validate --config examples/all-12-chains-mainnet/mesh.json
 
   build-and-push:
     needs: test
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

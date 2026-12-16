@@ -1,0 +1,43 @@
+{
+  "name": "all-12-chains-mainnet-validation",
+  "version": "3.1.0",
+  "description": "Systematic 12-chain validation manifest exercising all 12 built-in blockchain integrations (Bitcoin Core v32.1, portable x86-64 Ethereum Helios v0.12.2, Cardano Mithril, Stellar, Midnight, Xahau, XRP Ledger, Litecoin P2P scrypt, Dogecoin P2P CAuxPow, Algorand, Solana, and Zcash Equihash) simultaneously on Evernode Mainnet under 80% (4-of-5) HotPocket BFT consensus.",
+  "chains": [
+    "bitcoin",
+    "ethereum",
+    "cardano",
+    "stellar",
+    "midnight",
+    "xahau",
+    "xrpl",
+    "litecoin",
+    "dogecoin",
+    "algorand",
+    "solana",
+    "zcash"
+  ],
+  "validators": 5,
+  "consensus": {
+    "threshold": 80,
+    "roundtimeMs": 4000
+  },
+  "chainOptions": {
+    "bitcoin": {
+      "requireFullSync": false,
+      "assumeValid": false
+    }
+  },
+  "deployment": {
+    "mode": "public",
+    "minRamMb": 2560,
+    "minDiskMb": 12000,
+    "distinctIpRequired": true,
+    "distinctSubnet16Required": true,
+    "distinctRootDomainRequired": true,
+    "distinctAsnRequired": true,
+    "bitcoinNetwork": "signet"
+  },
+  "app": {
+    "entry": "./app.cjs"
+  }
+}

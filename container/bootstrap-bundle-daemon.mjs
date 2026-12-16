@@ -8,7 +8,7 @@
  * Responsibilities:
  *   1. Reads `/contract/sovereign-mesh/node-env.json` written by `install.sh`.
  *   2. Downloads & SHA-256-verifies the portable Linux amd64 verifier binary bundle
- *      (`bitcoind` v28.1, `bitcoin-cli` v28.1, `mithril-client`, and isolated `helios` v0.12.2)
+ *      (`bitcoind` v32.1, `bitcoin-cli` v32.1, `mithril-client`, and portable baseline x86-64 `helios` v0.12.2)
  *      into `/contract/sovereign-mesh/bin/`.
  *   3. Seeds `/contract/mesh/{mesh.json, custom-app.cjs, cluster-ready.json}`.
  *   4. Launches and supervises `container/supervisor.mjs` with `MESH_EXTERNAL_HPCORE=true`.

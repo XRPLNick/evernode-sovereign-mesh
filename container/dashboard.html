@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Evernode Sovereign Mesh v2.0 — Programmable Multichain BFT Consensus X-Ray</title>
+  <title>Evernode Sovereign Mesh v3.1 — Programmable 12-Chain BFT Consensus X-Ray</title>
   <style>
     :root {
       --bg: #070b14;
@@ -118,9 +118,9 @@
   <div class="wrap">
     <header>
       <div>
-        <h1>Evernode Sovereign Mesh v2.0 — Consensus X-Ray</h1>
+        <h1>Evernode Sovereign Mesh v3.1 — Consensus X-Ray</h1>
         <div class="subtitle" id="meshSubtitle">
-          Programmable HotPocket BFT multichain network running modular independently validating L1 clients — including a16z Ethereum Helios v0.12.2, Bitcoin Core v28.1, Cardano Mithril, Stellar, Midnight &amp; Xahau.
+          Programmable HotPocket BFT multichain network running modular independently validating L1 clients across 12 blockchains — Bitcoin Core v32.1, portable a16z Ethereum Helios v0.12.2, Cardano Mithril, Stellar, Midnight, Xahau, XRP Ledger, Litecoin, Dogecoin, Algorand, Solana &amp; Zcash.
         </div>
       </div>
       <div style="display:flex; gap:8px; flex-wrap:wrap;">
@@ -172,23 +172,35 @@
             <div>
               <label>Source Chain Proof</label>
               <select id="srcChain">
+                <option value="bitcoin">Bitcoin (bitcoind v32.1 P2P PoW)</option>
                 <option value="ethereum">Ethereum (Helios v0.12.2 BLS12-381 + MPT)</option>
-                <option value="midnight">Midnight (SCALE Blake2b-256 ZK Finality)</option>
-                <option value="bitcoin">Bitcoin (bitcoind v28.1 P2P PoW)</option>
                 <option value="cardano">Cardano (Mithril SPO STM Certificate)</option>
                 <option value="stellar">Stellar (XDR SHA-256 Quorum)</option>
+                <option value="midnight">Midnight (SCALE Blake2b-256 ZK Finality)</option>
                 <option value="xahau">Xahau (UNL Validated Ledger)</option>
+                <option value="xrpl">XRP Ledger (UNL Validated Ledger)</option>
+                <option value="litecoin">Litecoin (Direct TCP P2P scrypt PoW)</option>
+                <option value="dogecoin">Dogecoin (Direct TCP P2P CAuxPow)</option>
+                <option value="algorand">Algorand (Multi-Node State Proof Anchor)</option>
+                <option value="solana">Solana (Finalized Supermajority Quorum)</option>
+                <option value="zcash">Zcash (Equihash 200,9 + Sapling Root)</option>
               </select>
             </div>
             <div>
               <label>Target Native Settlement Chain</label>
               <select id="dstChain">
-                <option value="xahau">Xahau (Native SignerList)</option>
-                <option value="ethereum">Ethereum (Safe / MultiSig)</option>
+                <option value="xrpl">XRP Ledger (Native SignerList MultiSign)</option>
+                <option value="xahau">Xahau (Native SignerList MultiSign)</option>
                 <option value="stellar">Stellar (Native Ed25519 MultiSig)</option>
+                <option value="algorand">Algorand (Native Ed25519 MultisigAddr)</option>
+                <option value="ethereum">Ethereum (Safe / MultiSig)</option>
                 <option value="bitcoin">Bitcoin (Taproot Co-Sign)</option>
                 <option value="cardano">Cardano (Native MultiSig)</option>
                 <option value="midnight">Midnight (Compact ZK State Update)</option>
+                <option value="litecoin">Litecoin (P2WSH MultiSig)</option>
+                <option value="dogecoin">Dogecoin (P2SH MultiSig)</option>
+                <option value="solana">Solana (Ed25519 Multisig)</option>
+                <option value="zcash">Zcash (Transparent/Shielded Co-Sign)</option>
               </select>
             </div>
             <div>
@@ -312,15 +324,21 @@
 
   <script>
     const CHAIN_META_MAP = {
-      bitcoin: { id: "bitcoin", title: "Bitcoin", icon: "₿" },
+      bitcoin: { id: "bitcoin", title: "Bitcoin (Core v32.1)", icon: "₿" },
       ethereum: { id: "ethereum", title: "Ethereum (Helios)", icon: "⟠" },
       cardano: { id: "cardano", title: "Cardano (Mithril)", icon: "₳" },
       stellar: { id: "stellar", title: "Stellar", icon: "✦" },
       midnight: { id: "midnight", title: "Midnight", icon: "🌙" },
       xahau: { id: "xahau", title: "Xahau", icon: "✕" },
+      xrpl: { id: "xrpl", title: "XRP Ledger", icon: "✕" },
+      litecoin: { id: "litecoin", title: "Litecoin (P2P scrypt)", icon: "Ł" },
+      dogecoin: { id: "dogecoin", title: "Dogecoin (AuxPoW)", icon: "Ð" },
+      algorand: { id: "algorand", title: "Algorand", icon: "Ⱥ" },
+      solana: { id: "solana", title: "Solana", icon: "◎" },
+      zcash: { id: "zcash", title: "Zcash (Equihash)", icon: "ⓩ" },
     };
 
-    let activeChains = ["bitcoin", "ethereum", "cardano", "stellar", "midnight", "xahau"];
+    let activeChains = Object.keys(CHAIN_META_MAP);
     let actionsPopulated = false;
 
     function shortHex(v) {
@@ -342,12 +360,12 @@
         const ok = Boolean(lc.verified);
         const qOk = Boolean(qc.quorumVerified);
 
-        let metric1 = ["Height / Seq", lc.height ?? lc.sequence ?? lc.ledgerIndex ?? (lc.epoch ? "Epoch " + lc.epoch : "—")];
-        let metric2 = ["Verified Hash", shortHex(lc.blockHash || lc.bestHash || lc.certificateHash || lc.hash || lc.finalizedHash || lc.ledgerHash)];
+        let metric1 = ["Height / Seq", lc.height ?? lc.sequence ?? lc.ledgerIndex ?? lc.round ?? lc.slot ?? (lc.epoch ? "Epoch " + lc.epoch : "—")];
+        let metric2 = ["Verified Hash", shortHex(lc.blockHash || lc.bestHash || lc.certificateHash || lc.hash || lc.finalizedHash || lc.ledgerHash || lc.blockhash || lc.finalSaplingRoot)];
         let metric3 = ["Proof Detail", `Sources: ${lc.quorumSources ?? 0}/${lc.sourcesQueried ?? 0}`];
 
         if (id === "bitcoin") {
-          metric3 = ["P2P / Headers", `${lc.p2pPeers ?? 0} peers (${lc.headers ?? 0} hdrs)`];
+          metric3 = ["P2P / Daemon", `${lc.p2pPeers ?? 0} peers · ${lc.daemonSubversion || `${lc.headers ?? 0} hdrs`}`];
         } else if (id === "ethereum") {
           metric1 = ["Head / Finalized", lc.height ? `${lc.height} / ${lc.finalizedHeight ?? "—"}` : "—"];
           metric2 = ["State Root", shortHex(lc.stateRoot)];
@@ -357,6 +375,15 @@
           ];
         } else if (id === "cardano") {
           metric3 = ["SPO Signers", `${lc.signerCount ?? "—"} SPOs`];
+        } else if (id === "litecoin" || id === "dogecoin") {
+          metric3 = ["P2P / PoW", `${lc.p2pPeers ?? 0} peers · pow=${Boolean(lc.powValid)}`];
+        } else if (id === "algorand") {
+          metric3 = ["State Proof Round", `${lc.latestStateProofRound ?? "—"}`];
+        } else if (id === "solana") {
+          metric1 = ["Finalized Slot", `${lc.slot ?? "—"} (Ep ${lc.epoch ?? "—"})`];
+        } else if (id === "zcash") {
+          metric2 = ["Sapling Root", shortHex(lc.finalSaplingRoot || lc.bestHash)];
+          metric3 = ["Equihash (200,9)", lc.equihashValid ? "Valid ✓" : "Pending"];
         }
 
         return `

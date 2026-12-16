@@ -3,7 +3,7 @@
  *
  * Runs inside each HotPocket container and produces `/contract/mesh/local-chains.json`
  * ONLY for the chains enabled in the active `mesh.json` manifest:
- *   1. Bitcoin  -> Local `bitcoind` v28.1 P2P validating node (127.0.0.1) + 80-byte raw header double-SHA256 PoW check
+ *   1. Bitcoin  -> Local `bitcoind` v32.1 P2P validating node (127.0.0.1) + 80-byte raw header double-SHA256 PoW check
  *   2. Ethereum -> Local `a16z/helios` v0.12.2 Rust light client (127.0.0.1:18545) verifying BLS12-381 Sync Committee + MPT eth_getProof
  *   3. Cardano  -> Local IOG `mithril-client` v0.13.9 verifying live Mainnet SPO STM certificates against Genesis VK
  *   4. Stellar  -> Independent Horizon validators + raw binary XDR `LedgerHeader` SHA-256 recomputation
@@ -191,7 +191,7 @@ export function createBitcoinRpcCaller({ rpcPort = 38332, rpcUser = "mesh", rpcP
 }
 
 /**
- * 1. Bitcoin: local bitcoind v28.1 P2P validating node + 80-byte raw header double-SHA256 PoW check.
+ * 1. Bitcoin: local bitcoind v32.1 P2P validating node + 80-byte raw header double-SHA256 PoW check.
  * When `requireFullSync` is true (default), requires `initialblockdownload === false` AND `blocks >= headers`.
  */
 export async function verifyBitcoinLocal({
@@ -205,8 +205,8 @@ export async function verifyBitcoinLocal({
   const started = Date.now();
   const rpcCall = createBitcoinRpcCaller({ rpcPort, rpcUser, rpcPass });
   const proofMethod = !assumeValid
-    ? "bitcoind-v28.1-p2p+full-sync+assumevalid=0+double-sha256-pow"
-    : "bitcoind-v28.1-p2p+double-sha256-pow";
+    ? "bitcoind-v32.1-p2p+full-sync+assumevalid=0+double-sha256-pow"
+    : "bitcoind-v32.1-p2p+double-sha256-pow";
 
   try {
     const [chainInfo, netInfo] = await Promise.all([rpcCall("getblockchaininfo"), rpcCall("getnetworkinfo")]);
@@ -237,6 +237,8 @@ export async function verifyBitcoinLocal({
       network: chainInfo.chain || network,
       verified,
       proofMethod,
+      daemonSubversion: String(netInfo.subversion || ""),
+      protocolVersion: Number(netInfo.protocolversion || 0),
       height: blocks,
       headers,
       bestHash,

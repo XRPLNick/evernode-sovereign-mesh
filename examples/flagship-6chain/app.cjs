@@ -6,7 +6,7 @@
  *   - Ethereum Mainnet (a16z Helios v0.12.2 BLS12-381 Sync Committee + MPT eth_getProof)
  *   - Midnight (Substrate SCALE Blake2b-256 finalized stateRoot)
  *   - Cardano Mainnet (IOG Mithril SPO STM certificate chain)
- *   - Bitcoin (bitcoind v28.1 P2P + double-SHA256 PoW)
+ *   - Bitcoin (bitcoind v32.1 P2P + double-SHA256 PoW)
  *   - Stellar (XDR SHA-256 quorum) & Xahau (UNL validated ledger)
  */
 

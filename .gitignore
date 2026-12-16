@@ -11,3 +11,4 @@ container/node_modules/
 proof-5host-mainnet.json
 proof-*.json
 PROOF_REPORT*.json
+validation-*.json

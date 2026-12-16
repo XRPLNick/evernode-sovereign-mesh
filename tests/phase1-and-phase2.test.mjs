@@ -508,3 +508,154 @@ test("Phase 2 6-chain BFT quorum & phase2-multichain-expansion app commit determ
   assert.equal(replayRes.ok, false);
   assert.equal(replayRes.error, "replay_detected_trigger_already_settled");
 });
+
+test("v3.1 all-12-chains-mainnet validator app verifies 12/12 chains, preserves Bitcoin v32.1 subversion, and emits tri-chain MultiSig payloads", () => {
+  const manifestPath = path.resolve(__dirname, "../examples/all-12-chains-mainnet/mesh.json");
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  const v = validateMeshConfig(manifest);
+  assert.equal(v.valid, true, `manifest invalid: ${v.errors.join("; ")}`);
+  assert.equal(manifest.chains.length, 12);
+
+  const validators = Array.from({ length: 5 }, () => generateHpKeypair());
+  const unl = validators.map((k) => k.publicKeyHex).sort();
+  const verified12 = {
+    bitcoin: {
+      verified: true,
+      network: "signet",
+      daemonSubversion: "/Satoshi:32.1.0/",
+      height: 335500,
+      headers: 335500,
+      bestHash: "00".repeat(32),
+      p2pPeers: 8,
+      powValid: true,
+      proofMethod: "bitcoind-v32.1-p2p+full-sync+assumevalid=0+double-sha256-pow",
+    },
+    ethereum: {
+      verified: true,
+      network: "mainnet",
+      chainId: 1,
+      height: 22000000,
+      finalizedHeight: 21999936,
+      blockHash: `0x${"11".repeat(32)}`,
+      stateRoot: `0x${"22".repeat(32)}`,
+      depositContractEth: "58000000.0",
+      mptProofVerified: true,
+    },
+    cardano: { verified: true, network: "mainnet", epoch: 600, artifactHash: "aa".repeat(32), certificateHash: "bb".repeat(32) },
+    stellar: { verified: true, network: "pubnet", sequence: 60000000, hash: "cc".repeat(32), quorumSources: 2 },
+    midnight: { verified: true, network: "preview", height: 90100, finalizedHash: `0x${"33".repeat(32)}`, stateRoot: `0x${"44".repeat(32)}`, quorumSources: 2 },
+    xahau: { verified: true, network: "mainnet", ledgerIndex: 25000000, ledgerHash: "DD".repeat(32), quorumSources: 2 },
+    xrpl: { verified: true, network: "mainnet", ledgerIndex: 95000000, ledgerHash: "AA".repeat(32), quorumSources: 2 },
+    litecoin: { verified: true, network: "mainnet", height: 2900000, bestHash: "bb".repeat(32), powValid: true, p2pPeers: 2 },
+    dogecoin: { verified: true, network: "mainnet", height: 5700000, bestHash: "cc".repeat(32), powValid: true, p2pPeers: 2 },
+    algorand: { verified: true, network: "mainnet", round: 50000000, blockHash: "dd".repeat(32), quorumSources: 2 },
+    solana: { verified: true, network: "mainnet-beta", slot: 340000000, epoch: 780, blockhash: "11111111111111111111111111111111", quorumSources: 2 },
+    zcash: { verified: true, network: "mainnet", height: 2950000, bestHash: "ee".repeat(32), equihashValid: true, powValid: true, finalSaplingRoot: "ff".repeat(32) },
+  };
+
+  // Confirm 12/12 quorum evaluation preserves Bitcoin Core v32.1 daemonSubversion
+  const atts = validators.slice(0, 4).map((kp) => {
+    const attestation = { nodePubkey: kp.publicKeyHex, lclSeqNo: 100, timestamp: 1797411000000, chains: verified12 };
+    return { attestation, signature: signWithHpKey(canonicalJson(attestation), kp.privateKeyHex) };
+  });
+  const q = evaluateQuorumAttestations(atts, unl, { chains: BUILTIN_CHAIN_IDS, thresholdPct: 80 });
+  assert.equal(q.quorumReached, true);
+  assert.equal(q.quorumChainsVerified, 12);
+  assert.equal(q.chains.bitcoin.daemonSubversion, "/Satoshi:32.1.0/");
+
+  const app = require("../examples/all-12-chains-mainnet/app.cjs");
+  const runAction = (state, action, params, nonce, vc = verified12) => {
+    const callHash = sha256Hex(canonicalJson({ appName: app.name, action, nonce, params }));
+    const shares = validators.slice(0, 4).map((kp) => ({
+      nodePubkey: kp.publicKeyHex,
+      callHash,
+      verifiedChains: vc,
+      signature: signWithHpKey(canonicalJson({ callHash, nodePubkey: kp.publicKeyHex, verifiedChains: vc }), kp.privateKeyHex),
+    }));
+    return evaluateAppCall({
+      app,
+      appState: state,
+      action,
+      params,
+      nonce,
+      peerAppSignatures: shares,
+      unlPubkeys: unl,
+      supportedChains: BUILTIN_CHAIN_IDS,
+      thresholdPct: 80,
+      lclSeqNo: 101,
+      lclHash: "lcl101",
+      timestamp: 1797411001000,
+    });
+  };
+
+  // 1. attest_all_12_chains passes with 12/12 and fails if any chain is unverified
+  const partialChains = { ...verified12, zcash: { ...verified12.zcash, verified: false } };
+  const badAtt = runAction(app.initialState, "attest_all_12_chains", { note: "partial" }, "n-bad", partialChains);
+  assert.equal(badAtt.ok, false);
+  assert.equal(badAtt.error, "not_all_12_chains_verified");
+
+  const goodAtt = runAction(app.initialState, "attest_all_12_chains", { note: "all-12" }, "n-good");
+  assert.equal(goodAtt.ok, true);
+  assert.equal(goodAtt.certificate.result.attestation.chainsVerifiedCount, 12);
+  assert.equal(goodAtt.certificate.result.attestation.bitcoinSubversion, "/Satoshi:32.1.0/");
+
+  // 2. configure_trichain_vaults -> authorize_trichain_testnet_settlement -> replay rejection
+  const xrplVault = settlement.hpPubkeyToXrplAddress(generateHpKeypair().publicKeyHex);
+  const xahauVault = settlement.hpPubkeyToXahauAddress(generateHpKeypair().publicKeyHex);
+  const stellarVault = settlement.hpPubkeyToStellarAddress(generateHpKeypair().publicKeyHex);
+  const xrplDest = settlement.hpPubkeyToXrplAddress(generateHpKeypair().publicKeyHex);
+  const xahauDest = settlement.hpPubkeyToXahauAddress(generateHpKeypair().publicKeyHex);
+  const stellarDest = settlement.hpPubkeyToStellarAddress(generateHpKeypair().publicKeyHex);
+
+  const cfgRes = runAction(
+    goodAtt.nextState,
+    "configure_trichain_vaults",
+    {
+      xrplVaultAddress: xrplVault,
+      xrplNextSequence: 5,
+      xahauVaultAddress: xahauVault,
+      xahauNextSequence: 7,
+      stellarVaultPublicKey: stellarVault,
+      stellarNextSequence: "9001",
+    },
+    "n-cfg"
+  );
+  assert.equal(cfgRes.ok, true);
+
+  const settleRes = runAction(
+    cfgRes.nextState,
+    "authorize_trichain_testnet_settlement",
+    {
+      triggerId: "all-12-trigger-1",
+      xrplDestination: xrplDest,
+      xrplAmountDrops: "12000000",
+      xahauDestination: xahauDest,
+      xahauAmountDrops: "2000000",
+      stellarDestination: stellarDest,
+      stellarAmountStroops: "50000000",
+    },
+    "n-tri-1"
+  );
+  assert.equal(settleRes.ok, true);
+  assert.deepEqual(
+    settleRes.certificate.result.settlementPayloads.map((p) => p.chain),
+    ["xrpl", "xahau", "stellar"]
+  );
+  assert.equal(settleRes.nextState.vaults.xrplNextSequence, 6);
+  assert.equal(settleRes.nextState.vaults.xahauNextSequence, 8);
+  assert.equal(settleRes.nextState.vaults.stellarNextSequence, "9002");
+
+  const replayTri = runAction(
+    settleRes.nextState,
+    "authorize_trichain_testnet_settlement",
+    {
+      triggerId: "all-12-trigger-1",
+      xrplDestination: xrplDest,
+      xahauDestination: xahauDest,
+      stellarDestination: stellarDest,
+    },
+    "n-tri-2"
+  );
+  assert.equal(replayTri.ok, false);
+  assert.equal(replayTri.error, "replay_detected_trigger_already_settled");
+});

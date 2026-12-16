@@ -253,7 +253,9 @@ export async function runMeshBenchmark({
   const appLatencies = [];
   let lastAppCertId = null;
   let appSigners = 0;
-  const chosenAction = appActions.includes("record_attestation")
+  const chosenAction = appActions.includes("attest_all_12_chains")
+    ? "attest_all_12_chains"
+    : appActions.includes("record_attestation")
     ? "record_attestation"
     : appActions.includes("authorize_multichain_release")
     ? "authorize_multichain_release"
@@ -428,9 +430,9 @@ export function formatBenchmarkMarkdown(r) {
   const a = r.bftCommitBenchmarks.customAppCall;
   const m = r.cryptoMicrobenchmarks;
 
-  return `# Evernode Sovereign Mesh v2.0 — Reproducible Benchmarks
+  return `# Evernode Sovereign Mesh v3.1 — Reproducible Benchmarks
 
-All figures below were measured empirically on a live **${r.cluster.nodes}-node networked HotPocket BFT cluster** running real upstream L1 clients (\`bitcoind v28.1\`, \`a16z/helios v0.12.2\`, \`mithril-client v0.13.9\`, plus Stellar XDR, Midnight SCALE Blake2b-256, and Xahau UNL verifiers).
+All figures below were measured empirically on a live **${r.cluster.nodes}-node networked HotPocket BFT cluster** running real upstream L1 clients (\`bitcoind v32.1\`, portable baseline \`x86-64\` \`a16z/helios v0.12.2\`, \`mithril-client v0.13.9\`, plus all enabled cryptographic adapters across \`${r.cluster.enabledChains.join(", ")}\`).
 
 ## Reproduce These Benchmarks Yourself
 \`\`\`bash

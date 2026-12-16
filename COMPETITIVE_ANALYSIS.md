@@ -43,7 +43,7 @@ Being brutally honest about competitor strengths is critical for engineering cre
 No single competitor combines all four of these properties simultaneously — and **every single claim below can be verified locally in 3 minutes using this repo**:
 
 1. **Unrestricted Native L1 Light/Full Clients Inside BFT (Beats `ICP`, `Chainlink CRE`, `WAVS`):**
-   - Because HotPocket runs inside full POSIX Linux containers rather than a deterministic WASM jail, Sovereign Mesh co-locates **real unmodified upstream binaries** — `bitcoind v28.1` (C++), `a16z/helios v0.12.2` (Rust BLS12-381 + MPT), and `IOG mithril-client v0.13.9` (Rust SPO STM) — right inside every BFT validator node.
+   - Because HotPocket runs inside full POSIX Linux containers rather than a deterministic WASM jail, Sovereign Mesh co-locates **real unmodified upstream binaries** — `bitcoind v32.1` (C++), portable baseline `x86-64` `a16z/helios v0.12.2` (Rust BLS12-381 + MPT), and `IOG mithril-client v0.13.9` (Rust SPO STM) — right inside every BFT validator node.
    - *Reproduce it:* Run `./scripts/run-local-3node-mesh.sh && ./scripts/verify-3node-mesh.sh` and inspect `curl -s http://127.0.0.1:18181/api/status | jq '.localChains.chains.ethereum'` (live BLS12-381 + `eth_getProof` Deposit Contract balance verified in Rust on `127.0.0.1:18545`).
 2. **True Active-Active Per-App BFT State Machine Out of the Box (Beats `Akash`, `Flux`):**
    - Akash runs isolated containers. Flux's `g:` volume replication uses Syncthing eventual file sync / master-slave failover (a single malicious node writing to a synced volume is not stopped by a 2/3 BFT state-hash vote).
