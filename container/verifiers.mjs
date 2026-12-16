@@ -173,7 +173,7 @@ export function decodeOpReturnHex(scriptPubKeyHex) {
 
 export function createBitcoinRpcCaller({ rpcPort = 38332, rpcUser = "mesh", rpcPass = "" }) {
   const auth = Buffer.from(`${rpcUser}:${rpcPass}`).toString("base64");
-  return async (method, params = [], timeoutMs = 6000) => {
+  return async (method, params = [], timeoutMs = 15000) => {
     const data = await fetchJson(
       `http://127.0.0.1:${rpcPort}/`,
       {
@@ -821,7 +821,7 @@ export async function verifyStellarXdrQuorum({
   const started = Date.now();
   if (tryLocalDaemon && localHttpPort) {
     try {
-      const infoRes = await fetchJson(`http://127.0.0.1:${localHttpPort}/info`, {}, 3000);
+      const infoRes = await fetchJson(`http://127.0.0.1:${localHttpPort}/info`, {}, 12000);
       const info = infoRes?.info;
       const synced = String(info?.state || "") === "Synced!";
       const peersAuth = Number(info?.peers?.authenticated_count || 0);
@@ -1177,7 +1177,7 @@ async function verifyRippledStyleLedger({
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ method: "server_info", params: [{}] }),
           },
-          3000
+          10000
         ),
         fetchJson(
           localUrl,
@@ -1186,7 +1186,7 @@ async function verifyRippledStyleLedger({
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ method: "ledger", params: [{ ledger_index: "validated" }] }),
           },
-          3000
+          10000
         ),
       ]);
       const info = infoResp?.result?.info || {};

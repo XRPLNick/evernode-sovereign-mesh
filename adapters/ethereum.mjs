@@ -260,7 +260,13 @@ export function buildHeliosDaemonSpec({
       String(rpcPort),
     ],
     cwd: dataDir,
-    env: { PATH: process.env.PATH, HOME: "/tmp", RUST_LOG: "warn" },
+    env: {
+      PATH: process.env.PATH,
+      HOME: "/tmp",
+      RUST_LOG: "warn",
+      SSL_CERT_FILE: "/etc/ssl/certs/ca-certificates.crt",
+      SSL_CERT_DIR: "/etc/ssl/certs",
+    },
   };
 }
 

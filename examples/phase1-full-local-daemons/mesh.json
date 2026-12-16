@@ -52,8 +52,8 @@
   "deployment": {
     "mode": "public",
     "pinnedHosts": [],
-    "minRamMb": 6200,
-    "minDiskMb": 48000,
+    "minRamMb": 12000,
+    "minDiskMb": 70000,
     "minReputation": 100,
     "maxFeeEvr": 0.03,
     "distinctIpPreferred": true,

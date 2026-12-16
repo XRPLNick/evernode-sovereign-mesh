@@ -97,6 +97,8 @@ function normalizeRawMeshConfig(raw = {}) {
     chainOptions: {
       ...chainOptions,
       bitcoin: {
+        ...btcOpts,
+        ...(btcOpts.network !== undefined ? { network: String(btcOpts.network).trim().toLowerCase() } : {}),
         requireFullSync:
           btcOpts.requireFullSync !== undefined
             ? Boolean(btcOpts.requireFullSync)
@@ -105,6 +107,10 @@ function normalizeRawMeshConfig(raw = {}) {
           btcOpts.assumeValid !== undefined
             ? Boolean(btcOpts.assumeValid)
             : DEFAULT_MESH_CONFIG.chainOptions.bitcoin.assumeValid,
+        ...(btcOpts.autoAssumeUtxo !== undefined ? { autoAssumeUtxo: Boolean(btcOpts.autoAssumeUtxo) } : {}),
+        ...(btcOpts.deleteAssumeUtxoAfterLoad !== undefined
+          ? { deleteAssumeUtxoAfterLoad: Boolean(btcOpts.deleteAssumeUtxoAfterLoad) }
+          : {}),
       },
     },
     deployment: {
@@ -194,9 +200,10 @@ function computeRecommendedHostResources(config) {
       }
     } else if (chain === "stellar") {
       if (co.localDaemon === true) {
-        ramMb = 768;
-        diskMb = 4000;
-        mode = "stellar-core-sqlite-watcher";
+        const isStellarTest = String(co.network || "pubnet").toLowerCase().includes("test");
+        ramMb = isStellarTest ? 768 : 1536;
+        diskMb = isStellarTest ? 4000 : 27000;
+        mode = isStellarTest ? "stellar-core-testnet-sqlite-watcher" : "stellar-core-pubnet-sqlite-watcher";
       } else {
         mode = "xdr-sha256-quorum";
       }

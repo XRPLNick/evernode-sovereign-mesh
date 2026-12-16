@@ -29,6 +29,7 @@ import {
   buildRippledDaemonSpec,
   buildStellarCoreWatcherSpec,
   buildXahaudDaemonSpec,
+  CARDANO_ENV_FILES,
   getCardanoNetworkConfig,
   maybeLoadBitcoinAssumeUtxo,
 } from "../container/daemons.mjs";
@@ -152,7 +153,7 @@ test("Phase 1 & Phase 2 local daemon spec builders write bounded configs & verif
       assumeValid: false,
     });
     assert.ok(btcMain.args.includes("-prune=550"));
-    assert.ok(btcMain.args.includes("-dbcache=1536"));
+    assert.ok(btcMain.args.includes("-dbcache=512"));
     assert.ok(btcMain.args.includes("-par=4"));
     assert.ok(btcMain.args.includes("-maxconnections=16"));
     assert.ok(btcMain.args.includes("-assumevalid=0"));
@@ -175,19 +176,29 @@ test("Phase 1 & Phase 2 local daemon spec builders write bounded configs & verif
     });
     const stellarCfg = fs.readFileSync(stellar.cfgPath, "utf8");
     assert.match(stellarCfg, /CATCHUP_RECENT=0/);
+    assert.match(stellarCfg, /MAX_CONCURRENT_SUBPROCESSES=4/);
+    assert.match(stellarCfg, /BUCKETLIST_DB_INDEX_CUTOFF=0/);
+    assert.match(stellarCfg, /BUCKETLIST_DB_MEMORY_FOR_CACHING=64/);
+    assert.match(stellarCfg, /ENTRY_CACHE_SIZE=20000/);
     assert.match(stellarCfg, /sqlite3:\/\//);
     assert.match(stellarCfg, /LOG_FILE_PATH=""/);
     assert.doesNotMatch(stellarCfg, /AUTOMATIC_MAINTENANCE_/);
     assert.match(stellarCfg, /mesh-http-get https:\/\/history\.stellar\.org/);
     assert.match(stellarCfg, /www\.franklintempleton\.com/);
+    assert.equal(stellar.env.SSL_CERT_FILE, "/etc/ssl/certs/ca-certificates.crt");
 
     const xahau = buildXahaudDaemonSpec({
       binPath: "/usr/local/bin/xahaud",
       dataDir: path.join(tmp, "xahau"),
     });
     const xahauCfg = fs.readFileSync(xahau.cfgPath, "utf8");
+    const xahauValidators = fs.readFileSync(xahau.validatorsFile, "utf8");
     assert.match(xahauCfg, /online_delete=256/);
-    assert.match(xahauCfg, /21337/);
+    assert.match(xahauCfg, /bacab\.alloy\.ee 21337/);
+    assert.match(xahauCfg, /hubs\.xahau\.as16089\.net 21337/);
+    assert.match(xahauValidators, /EDA46E9C39B1389894E690E58914DC1029602870370A0993E5B87C4A24EAF4A8E8/);
+    assert.match(xahauValidators, /\[import_vl_keys\]/);
+    assert.equal(xahau.env.SSL_CERT_FILE, "/etc/ssl/certs/ca-certificates.crt");
 
     const midDev = buildMidnightNodeSpec({
       binPath: "/usr/local/bin/midnight-node",
@@ -231,9 +242,11 @@ test("Phase 1 & Phase 2 local daemon spec builders write bounded configs & verif
       network: "preview",
     });
     assert.equal(cardanoSpec.network, "preview");
-    assert.ok(cardanoSpec.args.includes("-M3072m"));
+    assert.ok(cardanoSpec.args.includes("-M1792m"));
     assert.deepEqual(getCardanoNetworkConfig("preview").cliNetworkArgs, ["--testnet-magic", "2"]);
     assert.deepEqual(getCardanoNetworkConfig("mainnet").cliNetworkArgs, ["--mainnet"]);
+    assert.ok(CARDANO_ENV_FILES.includes("checkpoints.json"));
+    assert.ok(CARDANO_ENV_FILES.includes("peer-snapshot.json"));
 
     let mithrilCalledArgs = null;
     const mithrilBoot = await bootstrapCardanoMithrilDb({
@@ -246,13 +259,19 @@ test("Phase 1 & Phase 2 local daemon spec builders write bounded configs & verif
       },
     });
     assert.equal(mithrilBoot.bootstrapped, true);
-    assert.deepEqual(mithrilCalledArgs.args.slice(0, 3), ["cardano-db", "download", "latest"]);
+    assert.deepEqual(mithrilCalledArgs.args.slice(0, 4), ["cardano-db", "download", "latest", "--include-ancillary"]);
     assert.match(mithrilCalledArgs.env.AGGREGATOR_ENDPOINT, /pre-release-preview/);
+    assert.ok(mithrilCalledArgs.env.ANCILLARY_VERIFICATION_KEY.length > 20);
 
-    // Verify modular Phase 1 pack selection
-    const packsAll = selectRequiredPhase1Packs(
-      JSON.parse(fs.readFileSync(path.resolve(__dirname, "../examples/phase1-full-local-daemons/mesh.json"), "utf8"))
+    // Verify Phase 1 mesh.json validates cleanly and preserves autoAssumeUtxo & deleteAssumeUtxoAfterLoad
+    const phase1MeshRaw = JSON.parse(
+      fs.readFileSync(path.resolve(__dirname, "../examples/phase1-full-local-daemons/mesh.json"), "utf8")
     );
+    const phase1Check = validateMeshConfig(phase1MeshRaw);
+    assert.equal(phase1Check.valid, true, `phase1 mesh.json invalid: ${phase1Check.errors.join("; ")}`);
+    assert.equal(phase1Check.config.chainOptions.bitcoin.autoAssumeUtxo, true);
+    assert.equal(phase1Check.config.chainOptions.bitcoin.deleteAssumeUtxoAfterLoad, true);
+    const packsAll = selectRequiredPhase1Packs(phase1MeshRaw);
     assert.deepEqual(packsAll.sort(), ["cardano", "midnight", "stellar", "xahau"]);
 
     const xrpl = buildRippledDaemonSpec({
@@ -326,6 +345,18 @@ test("Phase 1 & Phase 2 local daemon spec builders write bounded configs & verif
     assert.equal(autoRes.loaded, true);
     assert.equal(autoLoadTimeout, 2700000);
     assert.equal(fs.existsSync(path.join(autoDir, "utxo-snapshot.dat")), false);
+
+    // Also cleans up leftover utxo-snapshot.dat when bitcoind reports chainstates.length >= 2 (alreadyActive)
+    const activeDir = path.join(tmp, "btc-already-active");
+    fs.mkdirSync(activeDir, { recursive: true });
+    fs.writeFileSync(path.join(activeDir, "utxo-snapshot.dat"), "leftover-bytes");
+    const activeRes = await bootstrapBitcoinMainnetAssumeUtxo({
+      rpcCall: async (m) => (m === "getchainstates" ? { chainstates: [{ blocks: 100 }, { blocks: 965100 }] } : {}),
+      dataDir: activeDir,
+      deleteAfterLoad: true,
+    });
+    assert.equal(activeRes.alreadyActive, true);
+    assert.equal(fs.existsSync(path.join(activeDir, "utxo-snapshot.dat")), false);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

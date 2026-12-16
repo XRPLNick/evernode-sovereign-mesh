@@ -121,6 +121,53 @@ function signSingleXahauTx(txJson, secretSeed) {
   return rippleBinaryCodec.encode(fullTx);
 }
 
+async function submitSingleXahauTxWithSeqRetry({
+  rpcUrl,
+  account,
+  buildTxWithSeq,
+  secretSeed,
+  initialSeq,
+  label,
+  maxAttempts = 4,
+}) {
+  let seq = Number(initialSeq);
+  let lastSubmit = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const tx = buildTxWithSeq(seq);
+    const blob = signSingleXahauTx(tx, secretSeed);
+    const submitRes = await xahauRpc(rpcUrl, "submit", { tx_blob: blob });
+    lastSubmit = submitRes;
+    const txHash = submitRes?.tx_json?.hash;
+    const engineResult = String(submitRes?.engine_result || "");
+    if (txHash && ["tesSUCCESS", "terQUEUED"].includes(engineResult)) {
+      const val = await waitForXahauValidatedTx(rpcUrl, txHash);
+      if (val.txResult === "tesSUCCESS") {
+        return { hash: txHash, nextSeq: seq + 1, ledgerIndex: val.ledgerIndex };
+      }
+      throw new Error(`Xahau ${label} failed on ledger: ${val.txResult}`);
+    }
+    if (["tefPAST_SEQ", "terPRE_SEQ", "telCAN_NOT_QUEUE"].includes(engineResult) && attempt < maxAttempts) {
+      const avail = Number(submitRes?.account_sequence_available);
+      if (Number.isInteger(avail) && avail > 0) {
+        seq = avail;
+      } else {
+        await sleep(2000);
+        const info =
+          (await xahauRpc(rpcUrl, "account_info", { account, ledger_index: "current" }).catch(() => null)) ||
+          (await xahauRpc(rpcUrl, "account_info", { account, ledger_index: "validated" }).catch(() => null));
+        if (info?.account_data?.Sequence) {
+          seq = Number(info.account_data.Sequence);
+        }
+      }
+      console.warn(`  [WARN] Xahau ${label} got ${engineResult} (attempt ${attempt}/${maxAttempts}); retrying with Sequence=${seq}...`);
+      await sleep(1500);
+      continue;
+    }
+    throw new Error(`Xahau ${label} rejected: ${JSON.stringify(submitRes)}`);
+  }
+  throw new Error(`Xahau ${label} rejected after ${maxAttempts} attempts: ${JSON.stringify(lastSubmit)}`);
+}
+
 /**
  * Provision a live non-custodial M-of-N SignerList vault on Xahau Testnet and permanently disable its master key.
  */
@@ -135,80 +182,85 @@ export async function provisionXahauMultisigVault({
     throw new Error(`Need at least ${quorum} validator public keys for Xahau SignerListSet`);
   }
 
-  // Only 1 faucet call needed: the 4-of-5 Payment (>= 1 XAH reserve) atomically creates the recipient account!
-  const vaultCreds = await fundXahauTestnetAccount(faucetUrl);
-  const { publicKey: recipPub } = crypto.generateKeyPairSync("ed25519");
-  const recipPub32 = recipPub.export({ format: "der", type: "spki" }).subarray(-32);
-  const recipientAddress = hpPubkeyToXahauAddress(`ed${recipPub32.toString("hex")}`);
-  const accData = await waitForXahauAccountFunded(rpcUrl, vaultCreds.address);
+  let lastErr = null;
+  for (let vaultAttempt = 1; vaultAttempt <= 2; vaultAttempt++) {
+    try {
+      // Only 1 faucet call needed: the M-of-N Payment (>= 1 XAH reserve) atomically creates the recipient account!
+      const vaultCreds = await fundXahauTestnetAccount(faucetUrl);
+      const { publicKey: recipPub } = crypto.generateKeyPairSync("ed25519");
+      const recipPub32 = recipPub.export({ format: "der", type: "spki" }).subarray(-32);
+      const recipientAddress = hpPubkeyToXahauAddress(`ed${recipPub32.toString("hex")}`);
+      const accData = await waitForXahauAccountFunded(rpcUrl, vaultCreds.address);
 
-  let seq = Number(accData.Sequence);
-  const validatorXahauAddresses = validatorHpPubkeys.map((pk) => hpPubkeyToXahauAddress(pk));
+      let seq = Number(accData.Sequence);
+      const validatorXahauAddresses = validatorHpPubkeys.map((pk) => hpPubkeyToXahauAddress(pk));
 
-  // 1. Submit SignerListSet with quorum=M and weight=1 for every validator
-  const signerListTx = {
-    TransactionType: "SignerListSet",
-    Account: vaultCreds.address,
-    SignerQuorum: quorum,
-    SignerEntries: validatorXahauAddresses.map((addr) => ({
-      SignerEntry: { Account: addr, SignerWeight: 1 },
-    })),
-    Fee: "100",
-    Sequence: seq,
-    NetworkID: networkId,
-  };
-  const slBlob = signSingleXahauTx(signerListTx, vaultCreds.secret);
-  const slSubmit = await xahauRpc(rpcUrl, "submit", { tx_blob: slBlob });
-  const slHash = slSubmit?.tx_json?.hash;
-  if (!slHash || !["tesSUCCESS", "terQUEUED"].includes(slSubmit?.engine_result)) {
-    throw new Error(`Xahau SignerListSet rejected: ${JSON.stringify(slSubmit)}`);
-  }
-  const slVal = await waitForXahauValidatedTx(rpcUrl, slHash);
-  if (slVal.txResult !== "tesSUCCESS") {
-    throw new Error(`Xahau SignerListSet failed on ledger: ${slVal.txResult}`);
-  }
-  seq += 1;
+      // 1. Submit SignerListSet with quorum=M and weight=1 for every validator
+      const sl = await submitSingleXahauTxWithSeqRetry({
+        rpcUrl,
+        account: vaultCreds.address,
+        secretSeed: vaultCreds.secret,
+        initialSeq: seq,
+        label: "SignerListSet",
+        buildTxWithSeq: (s) => ({
+          TransactionType: "SignerListSet",
+          Account: vaultCreds.address,
+          SignerQuorum: quorum,
+          SignerEntries: validatorXahauAddresses.map((addr) => ({
+            SignerEntry: { Account: addr, SignerWeight: 1 },
+          })),
+          Fee: "100",
+          Sequence: s,
+          NetworkID: networkId,
+        }),
+      });
+      seq = sl.nextSeq;
 
-  // 2. Permanently disable the vault's master key (SetFlag: 4 = asfDisableMaster) so ONLY M-of-N validators can spend
-  const disableMasterTx = {
-    TransactionType: "AccountSet",
-    Account: vaultCreds.address,
-    SetFlag: 4,
-    Fee: "100",
-    Sequence: seq,
-    NetworkID: networkId,
-  };
-  const dmBlob = signSingleXahauTx(disableMasterTx, vaultCreds.secret);
-  const dmSubmit = await xahauRpc(rpcUrl, "submit", { tx_blob: dmBlob });
-  const dmHash = dmSubmit?.tx_json?.hash;
-  if (!dmHash || !["tesSUCCESS", "terQUEUED"].includes(dmSubmit?.engine_result)) {
-    throw new Error(`Xahau AccountSet (asfDisableMaster) rejected: ${JSON.stringify(dmSubmit)}`);
-  }
-  const dmVal = await waitForXahauValidatedTx(rpcUrl, dmHash);
-  if (dmVal.txResult !== "tesSUCCESS") {
-    throw new Error(`Xahau AccountSet (asfDisableMaster) failed on ledger: ${dmVal.txResult}`);
-  }
-  seq += 1;
+      // 2. Permanently disable the vault's master key (SetFlag: 4 = asfDisableMaster) so ONLY M-of-N validators can spend
+      const dm = await submitSingleXahauTxWithSeqRetry({
+        rpcUrl,
+        account: vaultCreds.address,
+        secretSeed: vaultCreds.secret,
+        initialSeq: seq,
+        label: "AccountSet (asfDisableMaster)",
+        buildTxWithSeq: (s) => ({
+          TransactionType: "AccountSet",
+          Account: vaultCreds.address,
+          SetFlag: 4,
+          Fee: "100",
+          Sequence: s,
+          NetworkID: networkId,
+        }),
+      });
 
-  // 3. Verify on-ledger Flags (lsfDisableMaster = 0x00100000) and SignerList
-  const finalInfo = await xahauRpc(rpcUrl, "account_info", { account: vaultCreds.address, ledger_index: "validated" });
-  const masterDisabled = Boolean((Number(finalInfo?.account_data?.Flags || 0) & 0x00100000) !== 0);
-  if (!masterDisabled) {
-    throw new Error("Verification failed: Xahau vault lsfDisableMaster flag not set on ledger");
-  }
+      // 3. Verify on-ledger Flags (lsfDisableMaster = 0x00100000) and SignerList
+      const finalInfo = await xahauRpc(rpcUrl, "account_info", { account: vaultCreds.address, ledger_index: "validated" });
+      const masterDisabled = Boolean((Number(finalInfo?.account_data?.Flags || 0) & 0x00100000) !== 0);
+      if (!masterDisabled) {
+        throw new Error("Verification failed: Xahau vault lsfDisableMaster flag not set on ledger");
+      }
 
-  return {
-    vaultAddress: vaultCreds.address,
-    recipientAddress,
-    nextSequence: Number(finalInfo.account_data.Sequence),
-    networkId,
-    quorum,
-    masterDisabled: true,
-    validatorAddresses: validatorXahauAddresses,
-    signerListTxHash: slHash,
-    disableMasterTxHash: dmHash,
-    explorerVaultUrl: `https://explorer.xahau-test.net/${vaultCreds.address}`,
-  };
+      return {
+        vaultAddress: vaultCreds.address,
+        recipientAddress,
+        nextSequence: Number(finalInfo.account_data.Sequence),
+        networkId,
+        quorum,
+        masterDisabled: true,
+        validatorAddresses: validatorXahauAddresses,
+        signerListTxHash: sl.hash,
+        disableMasterTxHash: dm.hash,
+        explorerVaultUrl: `https://explorer.xahau-test.net/${vaultCreds.address}`,
+      };
+    } catch (err) {
+      lastErr = err;
+      if (vaultAttempt < 2) {
+        console.warn(`  [WARN] provisionXahauMultisigVault attempt ${vaultAttempt}/2 failed (${err.message}); retrying with fresh faucet vault...`);
+        await sleep(3000);
+      }
+    }
+  }
+  throw lastErr;
 }
 
 /**

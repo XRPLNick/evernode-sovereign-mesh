@@ -11,11 +11,73 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { downloadStreamToFile } from "./mesh-http-get.mjs";
 
 const execFileAsync = promisify(execFile);
+
+const DEFAULT_SSL_ENV = {
+  SSL_CERT_FILE: "/etc/ssl/certs/ca-certificates.crt",
+  SSL_CERT_DIR: "/etc/ssl/certs",
+};
+
+function runStreamingProcess(bin, args, { cwd, env, timeout = 2400000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    const TAIL_LIMIT = 32768;
+    let outTail = "";
+    let errTail = "";
+    let settled = false;
+    const appendTail = (prev, chunk) => {
+      const next = prev + chunk.toString("utf8");
+      return next.length > TAIL_LIMIT ? next.slice(-TAIL_LIMIT) : next;
+    };
+    child.stdout.on("data", (d) => {
+      outTail = appendTail(outTail, d);
+    });
+    child.stderr.on("data", (d) => {
+      errTail = appendTail(errTail, d);
+    });
+    const timer =
+      timeout > 0
+        ? setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+            reject(
+              new Error(
+                `Process ${bin} timed out after ${timeout}ms. Tail: ${errTail.slice(-1000) || outTail.slice(-1000)}`
+              )
+            );
+          }, timeout)
+        : null;
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      reject(err);
+    });
+    child.on("close", (code, signal) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (code === 0) {
+        resolve({ stdout: outTail, stderr: errTail });
+      } else {
+        reject(
+          new Error(
+            `Process ${bin} exited with code=${code} signal=${signal}: ${(errTail || outTail).slice(-1200)}`
+          )
+        );
+      }
+    });
+  });
+}
 
 export const DEFAULT_BITCOIN_MAINNET_ASSUMEUTXO_SOURCES = [
   {
@@ -38,6 +100,8 @@ export const CARDANO_NETWORK_CONFIGS = {
     aggregatorUrl: "https://aggregator.release-mainnet.api.mithril.network/aggregator",
     genesisVk:
       "5b3139312c36362c3134302c3138352c3133382c31312c3233372c3230372c3235302c3134342c32372c322c3138382c33302c31322c38312c3135352c3230342c31302c3137392c37352c32332c3133382c3139362c3231372c352c31342c32302c35372c37392c33392c3137365d",
+    ancillaryVk:
+      "5b32332c37312c39362c3133332c34372c3235332c3232362c3133362c3233352c35372c3136342c3130362c3138362c322c32312c32392c3132302c3136332c38392c3132312c3137372c3133382c3230382c3133382c3231342c39392c35382c32322c302c35382c332c36395d",
     cliNetworkArgs: ["--mainnet"],
     configBaseUrl: "https://book.play.dev.cardano.org/environments/mainnet",
   },
@@ -46,6 +110,8 @@ export const CARDANO_NETWORK_CONFIGS = {
     aggregatorUrl: "https://aggregator.release-preprod.api.mithril.network/aggregator",
     genesisVk:
       "5b3132372c37332c3132342c3136312c362c3133372c3133312c3231332c3230372c3131372c3139382c38352c3137362c3139392c3136322c3234312c36382c3132332c3131392c3134352c31332c3233322c3234332c34392c3232392c322c3234392c3230352c3230352c33392c3233352c34345d",
+    ancillaryVk:
+      "5b3138392c3139322c3231362c3135302c3131342c3231362c3233372c3231302c34352c31382c32312c3139362c3230382c3234362c3134362c322c3235322c3234332c3235312c3139372c32382c3135372c3230342c3134352c33302c31342c3232382c3136382c3132392c38332c3133362c33365d",
     cliNetworkArgs: ["--testnet-magic", "1"],
     configBaseUrl: "https://book.play.dev.cardano.org/environments/preprod",
   },
@@ -54,6 +120,8 @@ export const CARDANO_NETWORK_CONFIGS = {
     aggregatorUrl: "https://aggregator.pre-release-preview.api.mithril.network/aggregator",
     genesisVk:
       "5b3132372c37332c3132342c3136312c362c3133372c3133312c3231332c3230372c3131372c3139382c38352c3137362c3139392c3136322c3234312c36382c3132332c3131392c3134352c31332c3233322c3234332c34392c3232392c322c3234392c3230352c3230352c33392c3233352c34345d",
+    ancillaryVk:
+      "5b3138392c3139322c3231362c3135302c3131342c3231362c3233372c3231302c34352c31382c32312c3139362c3230382c3234362c3134362c322c3235322c3234332c3235312c3139372c32382c3135372c3230342c3134352c33302c31342c3232382c3136382c3132392c38332c3133362c33365d",
     cliNetworkArgs: ["--testnet-magic", "2"],
     configBaseUrl: "https://book.play.dev.cardano.org/environments/preview",
   },
@@ -66,6 +134,8 @@ export const CARDANO_ENV_FILES = [
   "shelley-genesis.json",
   "alonzo-genesis.json",
   "conway-genesis.json",
+  "checkpoints.json",
+  "peer-snapshot.json",
 ];
 
 export function getCardanoNetworkConfig(network = "mainnet") {
@@ -116,7 +186,7 @@ export function buildBitcoindDaemonSpec({
 } = {}) {
   fs.mkdirSync(dataDir, { recursive: true });
   const netNorm = String(network || "signet").trim().toLowerCase();
-  const effectiveDbCache = Number(dbcacheMb || (netNorm === "mainnet" ? 1536 : 512));
+  const effectiveDbCache = Number(dbcacheMb || 512);
   const effectivePar = Number(par || (netNorm === "mainnet" ? 4 : 2));
   const effectiveMaxConn = Number(maxConnections || (netNorm === "mainnet" ? 16 : 8));
   // On Mainnet default to Bitcoin Core v32.1's compiled-in defaultAssumeValid (#966,143) unless explicitly disabled;
@@ -249,7 +319,17 @@ export async function bootstrapBitcoinMainnetAssumeUtxo({
   log = () => {},
 } = {}) {
   const markerPath = path.join(dataDir, "assumeutxo-loaded.json");
+  const localSnap = path.join(dataDir, "utxo-snapshot.dat");
+  const shaSidecar = `${localSnap}.sha256`;
+  const cleanupTempSnap = () => {
+    if (deleteAfterLoad && fs.existsSync(localSnap)) {
+      fs.rmSync(localSnap, { force: true });
+      fs.rmSync(shaSidecar, { force: true });
+      log("info", `Deleted temporary AssumeUTXO snapshot ${localSnap} to reclaim disk`);
+    }
+  };
   if (fs.existsSync(markerPath)) {
+    cleanupTempSnap();
     return { attempted: false, alreadyLoaded: true };
   }
 
@@ -262,6 +342,7 @@ export async function bootstrapBitcoinMainnetAssumeUtxo({
         markerPath,
         JSON.stringify({ loadedAt: new Date().toISOString(), alreadyActive: true, chainstates: states }, null, 2)
       );
+      cleanupTempSnap();
       return { attempted: false, alreadyLoaded: true, alreadyActive: true };
     }
   } catch {
@@ -272,6 +353,7 @@ export async function bootstrapBitcoinMainnetAssumeUtxo({
   const headers = Number(chainInfo?.headers || 0);
   const blocks = Number(chainInfo?.blocks || 0);
   if (!chainInfo?.initialblockdownload && headers > 0 && blocks >= headers) {
+    cleanupTempSnap();
     return { attempted: false, alreadyLoaded: true, fullySynced: true };
   }
 
@@ -298,8 +380,6 @@ export async function bootstrapBitcoinMainnetAssumeUtxo({
     return { attempted: false, reason: "waiting_for_headers", headers, targetHeight: minSourceHeight };
   }
 
-  const localSnap = path.join(dataDir, "utxo-snapshot.dat");
-  const shaSidecar = `${localSnap}.sha256`;
   let chosenSource = sources.find((s) => headers >= s.height) || sources[sources.length - 1];
 
   if (!fs.existsSync(localSnap)) {
@@ -410,6 +490,10 @@ NETWORK_PASSPHRASE="${passphrase}"
 DATABASE="sqlite3://${dbPath}"
 BUCKET_DIR_PATH="${bucketsDir}"
 CATCHUP_RECENT=0
+MAX_CONCURRENT_SUBPROCESSES=4
+BUCKETLIST_DB_INDEX_CUTOFF=0
+BUCKETLIST_DB_MEMORY_FOR_CACHING=64
+ENTRY_CACHE_SIZE=20000
 PREFERRED_PEERS=["core-testnet1.stellar.org:11625","core-testnet2.stellar.org:11625","core-testnet3.stellar.org:11625"]
 
 [[HOME_DOMAINS]]
@@ -447,6 +531,10 @@ NETWORK_PASSPHRASE="${passphrase}"
 DATABASE="sqlite3://${dbPath}"
 BUCKET_DIR_PATH="${bucketsDir}"
 CATCHUP_RECENT=0
+MAX_CONCURRENT_SUBPROCESSES=4
+BUCKETLIST_DB_INDEX_CUTOFF=0
+BUCKETLIST_DB_MEMORY_FOR_CACHING=64
+ENTRY_CACHE_SIZE=20000
 PREFERRED_PEERS=[
   "core-live-a.stellar.org:11625",
   "core-live-b.stellar.org:11625",
@@ -641,7 +729,7 @@ HISTORY="${hist("https://history.stellar.org/prd/core-live/core_live_003/{0}")}"
     cwd: dataDir,
     cfgPath,
     httpGetBin: resolvedHttpGet || null,
-    env: { PATH: process.env.PATH, HOME: dataDir },
+    env: { PATH: process.env.PATH, HOME: dataDir, ...DEFAULT_SSL_ENV },
     nicePriority: 10,
   };
 }
@@ -673,10 +761,14 @@ ED74D4036C6591A4BDF9C54CEFA39B996A5DCE5F86D11FDA1874481CE9D5A1CDC1
 https://vl.xahau.org
 
 [validator_list_keys]
+EDA46E9C39B1389894E690E58914DC1029602870370A0993E5B87C4A24EAF4A8E8
+
+[import_vl_keys]
 ED45D1840EE724BE327ABE9146503D5848EFD5F38B6D5FEDE71E80ACCE5E6E738B
+ED2677ABFFD1B33AC6FBC3062B71F1E8397C1505E1C42C64D11AD1B28FF73F4734
 `;
 
-  const cfg = `# Auto-generated by Sovereign Mesh v3.0 (Xahau P2P Tracking Node, online_delete=256)
+  const cfg = `# Auto-generated by Sovereign Mesh v3.2 (Xahau P2P Tracking Node, online_delete=256)
 [server]
 port_rpc_admin_local
 port_peer
@@ -714,7 +806,7 @@ ${path.join(dataDir, "db")}
 256
 
 [ips]
-${isTestnet ? "xahau-test.net 21338" : "hubs.xahau.network 21337\nxahau.org 21337"}
+${isTestnet ? "xahau-test.net 21338" : "bacab.alloy.ee 21337\nhubs.xahau.as16089.net 21337"}
 
 [validators_file]
 ${validatorsFile}
@@ -732,7 +824,7 @@ ${validatorsFile}
     cwd: dataDir,
     cfgPath,
     validatorsFile,
-    env: { PATH: process.env.PATH, HOME: dataDir },
+    env: { PATH: process.env.PATH, HOME: dataDir, ...DEFAULT_SSL_ENV },
     nicePriority: 10,
   };
 }
@@ -809,6 +901,7 @@ export function buildMidnightNodeSpec({
   const env = {
     PATH: process.env.PATH,
     HOME: dataDir,
+    ...DEFAULT_SSL_ENV,
     RUST_BACKTRACE: "1",
     CFG_PRESET: effectivePreset,
     BASE_PATH: dataDir,
@@ -894,6 +987,7 @@ export function buildMidnightIndexerSpec({
     env: {
       PATH: process.env.PATH,
       HOME: dataDir,
+      ...DEFAULT_SSL_ENV,
       RUST_LOG: "info",
       APP__APPLICATION__NETWORK_ID: networkId,
       APP__INFRA__NODE__URL: nodeWsUrl,
@@ -966,16 +1060,17 @@ export async function bootstrapCardanoMithrilDb({
   mithrilBin,
   dataDir,
   network = "preview",
-  execFileFn = execFileAsync,
+  execFileFn = runStreamingProcess,
   log = () => {},
 } = {}) {
   const netCfg = getCardanoNetworkConfig(network);
   const markerPath = path.join(dataDir, "mithril-db-bootstrapped.json");
   const immutableDir = path.join(dataDir, "db", "immutable");
+  const ledgerDir = path.join(dataDir, "db", "ledger");
   if (fs.existsSync(markerPath)) {
     return { attempted: false, alreadyBootstrapped: true };
   }
-  if (fs.existsSync(immutableDir) && fs.readdirSync(immutableDir).length > 10) {
+  if (fs.existsSync(immutableDir) && fs.readdirSync(immutableDir).length > 10 && fs.existsSync(ledgerDir)) {
     writeFileIfChanged(
       markerPath,
       JSON.stringify({ bootstrappedAt: new Date().toISOString(), network: netCfg.network, existingDb: true }, null, 2)
@@ -986,22 +1081,23 @@ export async function bootstrapCardanoMithrilDb({
   fs.mkdirSync(dataDir, { recursive: true });
   log(
     "info",
-    `Bootstrapping Cardano ${netCfg.network} relay DB via Mithril SPO-STM verified cardano-db download latest...`
+    `Bootstrapping Cardano ${netCfg.network} relay DB via Mithril SPO-STM verified cardano-db download latest --include-ancillary...`
   );
   const env = {
     ...process.env,
+    ...DEFAULT_SSL_ENV,
     HOME: dataDir,
     AGGREGATOR_ENDPOINT: netCfg.aggregatorUrl,
     GENESIS_VERIFICATION_KEY: netCfg.genesisVk,
+    ANCILLARY_VERIFICATION_KEY: netCfg.ancillaryVk,
   };
   await execFileFn(
     mithrilBin,
-    ["cardano-db", "download", "latest", "--download-dir", dataDir],
+    ["cardano-db", "download", "latest", "--include-ancillary", "--download-dir", dataDir],
     {
       cwd: dataDir,
       env,
       timeout: 2400000,
-      maxBuffer: 16 * 1024 * 1024,
     }
   );
   writeFileIfChanged(
@@ -1011,12 +1107,13 @@ export async function bootstrapCardanoMithrilDb({
         bootstrappedAt: new Date().toISOString(),
         network: netCfg.network,
         aggregatorUrl: netCfg.aggregatorUrl,
+        includeAncillary: true,
       },
       null,
       2
     )
   );
-  log("info", `Cardano ${netCfg.network} Mithril cardano-db bootstrap verified & extracted into ${dataDir}/db`);
+  log("info", `Cardano ${netCfg.network} Mithril cardano-db (+ ancillary ledger state) verified & extracted into ${dataDir}/db`);
   return { attempted: true, bootstrapped: true, network: netCfg.network };
 }
 
@@ -1079,7 +1176,7 @@ export function buildCardanoRelaySpec({
     cfg,
   ];
   if (netCfg.network !== "mainnet") {
-    args.push("+RTS", "-N2", "-M3072m", "-RTS");
+    args.push("+RTS", "-N2", "-M1792m", "-RTS");
   }
   return {
     cmd: binPath,
@@ -1178,7 +1275,7 @@ ${validatorsFile}
     cwd: dataDir,
     cfgPath,
     validatorsFile,
-    env: { PATH: process.env.PATH, HOME: dataDir },
+    env: { PATH: process.env.PATH, HOME: dataDir, ...DEFAULT_SSL_ENV },
     nicePriority: 10,
   };
 }

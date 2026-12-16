@@ -731,6 +731,7 @@ async function main() {
   let heliosBootstrapping = false;
   let heliosRetryTimer = null;
   let activeEthereumExecutionRpc = ETHEREUM_EXECUTION_RPCS[0] || DEFAULT_EXECUTION_RPC;
+  let activeBeaconRpcIdx = 0;
   let consecutiveHeliosFailures = 0;
 
   const heliosProc = new ManagedProcess("helios", () => {
@@ -770,11 +771,16 @@ async function main() {
           excludeRpc: rotateExecutionRpc ? activeEthereumExecutionRpc : "",
         }),
       ]);
-      heliosCheckpointMeta = cpMeta;
+      if (rotateExecutionRpc && ETHEREUM_BEACON_RPCS.length > 1) {
+        activeBeaconRpcIdx = (activeBeaconRpcIdx + 1) % ETHEREUM_BEACON_RPCS.length;
+        heliosCheckpointMeta = { ...cpMeta, consensusRpc: ETHEREUM_BEACON_RPCS[activeBeaconRpcIdx] };
+      } else {
+        heliosCheckpointMeta = cpMeta;
+      }
       activeEthereumExecutionRpc = execChoice.url || activeEthereumExecutionRpc;
       log(
         "info",
-        `Helios ready (${heliosCheckpointMeta.source}, slot=${heliosCheckpointMeta.slot}, execRpc=${activeEthereumExecutionRpc})`
+        `Helios ready (${heliosCheckpointMeta.source}, slot=${heliosCheckpointMeta.slot}, beaconRpc=${heliosCheckpointMeta.consensusRpc}, execRpc=${activeEthereumExecutionRpc})`
       );
       if (rotateExecutionRpc) {
         await heliosProc.stop("SIGTERM", 5000);
@@ -921,32 +927,58 @@ async function main() {
     }),
   };
 
-  // Non-blocking sequential background bootstrapper for heavy Phase 1 snapshots (Bitcoin AssumeUTXO -> Cardano Mithril DB)
-  // Sequencing prevents concurrent ~9.4 GB + ~15.3 GB unpack disk peaks inside bounded Evernode containers.
+  let latestHpStatus = {
+    connected: false,
+    lclSeqNo: 0,
+    lclHash: "",
+    peerCount: 0,
+    roundTime: Number(meshConfig.consensus.roundtimeMs || 2000),
+    unl: (clusterMeta?.unl || hpCfg?.contract?.unl || []).map((k) => k.toLowerCase()).sort(),
+  };
+  let latestConsensusState = null;
+
+  // Non-blocking sequential background bootstrapper for heavy Phase 1 snapshots (Bitcoin AssumeUTXO -> Stellar Core -> Cardano Mithril DB)
+  // Sequencing prevents concurrent ~9.4 GB + ~15.3 GB unpack disk & RAM peaks inside bounded Evernode containers.
   const bootstrapProgress = {
     bitcoinAssumeUtxo: { status: "idle" },
     cardanoMithrilDb: { status: "idle" },
   };
   let heavyBootstrapRunning = false;
 
+  const isBitcoinAssumeUtxoEnabled = () => {
+    const btcOpts = meshConfig?.chainOptions?.bitcoin || {};
+    return (
+      meshConfig.chains.includes("bitcoin") &&
+      getBitcoinNetwork() === "mainnet" &&
+      Boolean(
+        btcOpts.autoAssumeUtxo ||
+          btcOpts.assumeUtxoUrl ||
+          btcOpts.assumeUtxoSnapshotPath ||
+          process.env.BITCOIN_ASSUMEUTXO_PATH ||
+          process.env.BITCOIN_ASSUMEUTXO_URL
+      )
+    );
+  };
+
   async function runHeavyPhase1Bootstraps() {
     if (heavyBootstrapRunning || shuttingDown) return;
     heavyBootstrapRunning = true;
     try {
+      // 1. Allow HotPocket UNL Phase A -> Phase B -> Phase C activation to settle contention-free before multi-GB downloads
+      if (EXTERNAL_HPCORE) {
+        const waitDeadline = Date.now() + 45000;
+        while (!shuttingDown && Date.now() < waitDeadline) {
+          if (Number(latestHpStatus?.unl?.length || 0) >= 2 && Number(latestHpStatus?.lclSeqNo || 0) >= 60) {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 2000));
+        }
+      }
       const enabled = meshConfig.chains.slice();
-      const btcNet = getBitcoinNetwork();
       const btcOpts = meshConfig?.chainOptions?.bitcoin || {};
-      const wantAssumeUtxo =
-        enabled.includes("bitcoin") &&
-        btcNet === "mainnet" &&
-        Boolean(
-          btcOpts.autoAssumeUtxo ||
-            btcOpts.assumeUtxoUrl ||
-            btcOpts.assumeUtxoSnapshotPath ||
-            process.env.BITCOIN_ASSUMEUTXO_PATH ||
-            process.env.BITCOIN_ASSUMEUTXO_URL
-        );
+      const wantAssumeUtxo = isBitcoinAssumeUtxoEnabled();
 
+      // 2. Complete Bitcoin Mainnet AssumeUTXO load & .dat cleanup FIRST so loadtxoutset gets dedicated CPU/disk/RAM
       if (wantAssumeUtxo) {
         const rpcCall = createBitcoinRpcCaller({ rpcPort: BITCOIN_RPC_PORT, rpcUser: "mesh", rpcPass: btcRpcPass });
         bootstrapProgress.bitcoinAssumeUtxo = { status: "waiting_for_headers", updatedAt: new Date().toISOString() };
@@ -988,6 +1020,12 @@ async function main() {
         }
       }
 
+      // 3. Launch Stellar Core watcher right after Bitcoin AssumeUTXO completes (or immediately after UNL window if no AssumeUTXO)
+      if (!shuttingDown && meshConfig.chains.includes("stellar")) {
+        optionalDaemons.stellar.start();
+      }
+
+      // 4. Bootstrap Cardano Mithril DB (+ ancillary ledger state) and launch cardano-node relay
       const cardanoOpts = meshConfig?.chainOptions?.cardano || {};
       const wantCardanoRelay = enabled.includes("cardano") && cardanoOpts.mode === "relay";
       if (wantCardanoRelay && !shuttingDown) {
@@ -1057,10 +1095,15 @@ async function main() {
       await cardanoRelayProc.stop("SIGTERM", 10000);
     }
 
+    const deferStellarToBootstrap = EXTERNAL_HPCORE || isBitcoinAssumeUtxoEnabled();
     for (const [key, proc] of Object.entries(optionalDaemons)) {
       const chainId = key === "midnightIndexer" ? "midnight" : key;
       if (meshConfig.chains.includes(chainId)) {
-        proc.start();
+        if (key === "stellar" && deferStellarToBootstrap) {
+          log("info", "[stellar-core] deferred to sequential Phase 1 bootstrap pipeline (starts after Bitcoin AssumeUTXO)");
+        } else {
+          proc.start();
+        }
       } else {
         await proc.stop("SIGTERM", 8000);
       }
@@ -1211,16 +1254,19 @@ async function main() {
         },
       });
 
-      // Automatic Ethereum Helios Execution-RPC rotation on 3 consecutive verification failures
+      // Automatic Ethereum Helios Beacon + Execution RPC rotation after 120s startup grace & 8 consecutive failures
       if (enabled.includes("ethereum")) {
         if (result.chains?.ethereum?.verified) {
           consecutiveHeliosFailures = 0;
         } else {
-          consecutiveHeliosFailures += 1;
-          if (consecutiveHeliosFailures >= 3 && heliosProc.summary().running) {
-            consecutiveHeliosFailures = 0;
-            log("warn", "Helios failed 3 consecutive ticks; rotating Ethereum Execution RPC...");
-            ensureHeliosRunning({ rotateExecutionRpc: true });
+          const heliosUptimeMs = heliosProc.startedAt ? Date.now() - Date.parse(heliosProc.startedAt) : 0;
+          if (heliosProc.summary().running && heliosUptimeMs >= 120000) {
+            consecutiveHeliosFailures += 1;
+            if (consecutiveHeliosFailures >= 8) {
+              consecutiveHeliosFailures = 0;
+              log("warn", "Helios failed 8 consecutive ticks after 120s grace; rotating Beacon & Execution RPCs...");
+              ensureHeliosRunning({ rotateExecutionRpc: true });
+            }
           }
         }
       }
@@ -1254,16 +1300,7 @@ async function main() {
   refreshVerifiers();
   const verifierTimer = setInterval(refreshVerifiers, VERIFIER_INTERVAL_MS);
 
-  // 5. HotPocket status polling + automatic deterministic quorum sync loop
-  let latestHpStatus = {
-    connected: false,
-    lclSeqNo: 0,
-    lclHash: "",
-    peerCount: 0,
-    roundTime: Number(meshConfig.consensus.roundtimeMs || 2000),
-    unl: (clusterMeta?.unl || hpCfg?.contract?.unl || []).map((k) => k.toLowerCase()).sort(),
-  };
-  let latestConsensusState = null;
+  // 5. HotPocket status polling + automatic deterministic quorum sync loop (latestHpStatus initialized above)
 
   async function pollHotPocket() {
     if (!clusterReady || validatorPaused || !isHpcoreRunning() || shuttingDown) return;
@@ -1813,19 +1850,22 @@ async function main() {
         const threshold = Number(payload.threshold ?? meshConfig.consensus.threshold ?? 66);
         const roundtime = Number(payload.roundtime ?? meshConfig.consensus.roundtimeMs ?? 2000);
 
-        hpCfg.contract.id = String(payload.contractId || hpCfg.contract.id);
-        hpCfg.contract.unl = unl;
-        hpCfg.contract.consensus = hpCfg.contract.consensus || {};
-        hpCfg.contract.consensus.threshold = threshold;
-        hpCfg.contract.consensus.roundtime = roundtime;
-        hpCfg.contract.npl = { mode: "private" };
-        hpCfg.mesh = hpCfg.mesh || {};
-        hpCfg.mesh.known_peers = knownPeers;
-        fs.writeFileSync(HP_CFG_PATH, JSON.stringify(hpCfg, null, 2), "utf8");
+        const resolvedContractId = String(payload.contractId || hpCfg?.contract?.id || "");
+        if (!EXTERNAL_HPCORE) {
+          hpCfg.contract.id = resolvedContractId;
+          hpCfg.contract.unl = unl;
+          hpCfg.contract.consensus = hpCfg.contract.consensus || {};
+          hpCfg.contract.consensus.threshold = threshold;
+          hpCfg.contract.consensus.roundtime = roundtime;
+          hpCfg.contract.npl = { mode: "private" };
+          hpCfg.mesh = hpCfg.mesh || {};
+          hpCfg.mesh.known_peers = knownPeers;
+          fs.writeFileSync(HP_CFG_PATH, JSON.stringify(hpCfg, null, 2), "utf8");
+        }
 
         clusterMeta = {
           bootstrappedAt: new Date().toISOString(),
-          contractId: hpCfg.contract.id,
+          contractId: resolvedContractId,
           deploymentMode: String(payload.deploymentMode || meshConfig.deployment.mode),
           unl,
           knownPeers,
@@ -1834,8 +1874,10 @@ async function main() {
         writeJsonAtomic(CLUSTER_READY_FILE, clusterMeta);
         clusterReady = true;
 
-        await hpcoreProc.stop("SIGINT", 8000);
-        hpcoreProc.start();
+        if (!EXTERNAL_HPCORE) {
+          await hpcoreProc.stop("SIGINT", 8000);
+          hpcoreProc.start();
+        }
         refreshVerifiers();
         setTimeout(pollHotPocket, 4000);
 

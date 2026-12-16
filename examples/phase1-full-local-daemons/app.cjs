@@ -18,34 +18,38 @@ const sdkCore =
 const { defineMeshApp, settlement } = sdkCore;
 const PHASE1_CHAINS = ["bitcoin", "ethereum", "cardano", "stellar", "midnight", "xahau"];
 
-function checkAllSixPhase1Local(verifiedChains) {
+function checkActivePhase1Local(verifiedChains) {
   const c = verifiedChains || {};
-  const missing = PHASE1_CHAINS.filter((id) => !c[id]?.verified);
+  const active = PHASE1_CHAINS.filter((id) => Object.prototype.hasOwnProperty.call(c, id));
+  if (active.length < 3) {
+    return { ok: false, error: `insufficient_phase1_chains_active:${active.length}` };
+  }
+  const missing = active.filter((id) => !c[id]?.verified);
   if (missing.length > 0) {
     return { ok: false, error: `quorum_chains_missing:${missing.join(",")}` };
   }
-  if (c.bitcoin.network !== "main" || !c.bitcoin.fullySynced) {
+  if (active.includes("bitcoin") && (c.bitcoin.network !== "main" || !c.bitcoin.fullySynced)) {
     return {
       ok: false,
       error: `bitcoin_mainnet_not_fully_synced(network=${c.bitcoin.network},fullySynced=${c.bitcoin.fullySynced})`,
     };
   }
-  if (!c.ethereum.mptProofVerified) {
+  if (active.includes("ethereum") && !c.ethereum.mptProofVerified) {
     return { ok: false, error: "ethereum_helios_mpt_unverified" };
   }
-  if (!c.cardano.localDaemon) {
+  if (active.includes("cardano") && !c.cardano.localDaemon) {
     return { ok: false, error: "cardano_local_relay_required" };
   }
-  if (!c.stellar.localDaemon) {
+  if (active.includes("stellar") && !c.stellar.localDaemon) {
     return { ok: false, error: "stellar_local_core_required" };
   }
-  if (!c.midnight.localIndexer && !c.midnight.localDaemon) {
+  if (active.includes("midnight") && !c.midnight.localIndexer && !c.midnight.localDaemon) {
     return { ok: false, error: "midnight_local_indexer_or_node_required" };
   }
-  if (!c.xahau.localDaemon) {
+  if (active.includes("xahau") && !c.xahau.localDaemon) {
     return { ok: false, error: "xahau_local_xahaud_required" };
   }
-  return { ok: true };
+  return { ok: true, active };
 }
 
 function summarizePhase1Anchors(verifiedChains) {
@@ -129,18 +133,19 @@ module.exports = defineMeshApp({
 
   actions: {
     attest_phase1_local_daemons(ctx) {
-      const guard = checkAllSixPhase1Local(ctx.verifiedChains);
+      const guard = checkActivePhase1Local(ctx.verifiedChains);
       if (!guard.ok) return guard;
 
       const anchors = summarizePhase1Anchors(ctx.verifiedChains);
       const id = Number(ctx.state.totalAttestations || 0) + 1;
       const record = {
         attestationId: id,
-        note: String(ctx.params?.note || "phase1-6of6-local-daemons-mainnet-proof").slice(0, 160),
+        note: String(ctx.params?.note || "phase1-local-daemons-mainnet-proof").slice(0, 160),
         lclSeqNo: ctx.lclSeqNo,
         committedAtTimestamp: ctx.timestamp,
         signerCount: ctx.signers.length,
-        chainsVerifiedCount: PHASE1_CHAINS.length,
+        chainsVerifiedCount: guard.active.length,
+        activeChains: guard.active,
         bitcoinSubversion: anchors.bitcoin.daemonSubversion,
         anchors,
       };
@@ -208,7 +213,7 @@ module.exports = defineMeshApp({
         return { ok: false, error: "replay_detected_trigger_already_settled" };
       }
 
-      const guard = checkAllSixPhase1Local(ctx.verifiedChains);
+      const guard = checkActivePhase1Local(ctx.verifiedChains);
       if (!guard.ok) return guard;
 
       const xahauDestination = String(p.xahauDestination || "").trim();
@@ -254,7 +259,8 @@ module.exports = defineMeshApp({
         lclSeqNo: ctx.lclSeqNo,
         committedAtTimestamp: ctx.timestamp,
         signerCount: ctx.signers.length,
-        chainsVerifiedCount: PHASE1_CHAINS.length,
+        chainsVerifiedCount: guard.active.length,
+        activeChains: guard.active,
         xahauSequence: xahauSeq,
         stellarSequence: stellarSeq.toString(),
         stellarExpectedTxHash: stellarPayload.expectedTxHash,
