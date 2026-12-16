@@ -930,8 +930,11 @@ async function uploadAndWaitBundleCluster({
     primaryUnlCount = Number(pSt?.unlCount || 1);
   }
   if (nodes.length > 1 && primaryUnlCount < nodes.length) {
+    const useMidLadder = nodes.length >= 4 && targetThreshold > 60;
     console.log(
-      `\n[Phase B] Expanding HotPocket UNL 1 -> ${nodes.length} (tempThreshold=20% catch-up -> auto-locking ${targetThreshold}% BFT after 10 ledgers)...`
+      useMidLadder
+        ? `\n[Phase B] Expanding HotPocket UNL 1 -> ${nodes.length} (20% catch-up -> 60% majority lock @ +8 -> ${targetThreshold}% BFT lock @ +20)...`
+        : `\n[Phase B] Expanding HotPocket UNL 1 -> ${nodes.length} (tempThreshold=20% catch-up -> auto-locking ${targetThreshold}% BFT after 10 ledgers)...`
     );
     let activated = false;
     for (let attempt = 1; attempt <= 3; attempt++) {
@@ -950,9 +953,9 @@ async function uploadAndWaitBundleCluster({
           contractId: sharedContractId,
           unl,
           tempThreshold: 20,
+          ...(useMidLadder ? { midThreshold: 60, midAfterLedgers: 8, finalizeAfterLedgers: 20 } : { finalizeAfterLedgers: 10 }),
           finalThreshold: targetThreshold,
           roundtime: Number(meshConfig.consensus.roundtimeMs || 4000),
-          finalizeAfterLedgers: 10,
           nonce: crypto.randomUUID(),
           timestamp: Date.now(),
         };
@@ -1023,7 +1026,7 @@ async function uploadAndWaitBundleCluster({
     `\n[Phase C] Waiting for all ${nodes.length} Evernode hosts to converge at UNL=${nodes.length}, ` +
       `${targetThreshold}% BFT threshold, and lockstep advancing ledgers...`
   );
-  const waitDeadline = Date.now() + 180000;
+  const waitDeadline = Date.now() + 240000;
   let baselineLcl = null;
   let converged = false;
   while (Date.now() < waitDeadline) {

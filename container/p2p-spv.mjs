@@ -26,6 +26,16 @@ export const P2P_NETWORKS = Object.freeze({
     port: 9333,
     protocolVersion: 70015,
     seeds: ["seed-a.litecoin.loshan.co.uk", "dnsseed.litecointools.com", "dnsseed.thrasher.io"],
+    fallbackPeers: [
+      "23.148.24.52",
+      "84.32.64.95",
+      "5.231.240.234",
+      "185.8.107.195",
+      "176.9.48.105",
+      "144.2.101.8",
+      "162.19.222.208",
+      "65.108.78.104",
+    ],
     isAuxPow: false,
     checkpoint: {
       height: 3230853,
@@ -39,6 +49,24 @@ export const P2P_NETWORKS = Object.freeze({
     port: 22556,
     protocolVersion: 70015,
     seeds: ["seed2.multidoge.org", "seed.multidoge.org", "seed.dogecoin.com"],
+    fallbackPeers: [
+      "173.212.197.63",
+      "99.120.174.193",
+      "5.182.4.106",
+      "24.140.99.127",
+      "176.9.48.105",
+      "71.77.242.195",
+      "47.129.234.232",
+      "157.90.211.32",
+      "162.19.222.208",
+      "65.108.78.104",
+      "168.119.136.53",
+      "116.202.164.103",
+      "45.201.166.197",
+      "37.202.222.147",
+      "139.129.166.108",
+      "185.113.128.13",
+    ],
     isAuxPow: true,
     checkpoint: {
       height: 6500665,
@@ -61,7 +89,7 @@ function buildP2pMessage(magicHex, command, payload = Buffer.alloc(0)) {
 }
 
 function buildVersionPayload(protocolVersion) {
-  const ua = Buffer.from("/SovereignMesh:3.0.0/", "ascii");
+  const ua = Buffer.from("/SovereignMesh:3.1.0/", "ascii");
   const b = Buffer.alloc(85 + ua.length + 1);
   b.writeInt32LE(protocolVersion, 0);
   b.writeBigUInt64LE(0n, 4);
@@ -123,24 +151,57 @@ function saveCheckpoint(dataDir, checkpoint) {
   }
 }
 
-async function resolveSeedIps(seeds, maxPeers = 8) {
-  const results = await Promise.allSettled(seeds.map((s) => dns.resolve4(s)));
+export async function resolveSeedIps(seeds, maxPeers = 8, fallbackPeers = []) {
   const unique = [];
   const seen = new Set();
-  for (const r of results) {
-    if (r.status !== "fulfilled") continue;
-    for (const ip of r.value) {
-      if (!seen.has(ip)) {
-        seen.add(ip);
-        unique.push(ip);
+  const addIps = (arr) => {
+    for (const ip of arr || []) {
+      const s = String(ip || "").trim();
+      if (s && !seen.has(s)) {
+        seen.add(s);
+        unique.push(s);
       }
     }
+  };
+
+  // 1. Primary: system DNS resolver
+  const results = await Promise.allSettled(seeds.map((s) => dns.resolve4(s)));
+  for (const r of results) {
+    if (r.status === "fulfilled") addIps(r.value);
   }
-  // Shuffle for independent peer diversity across rounds
+
+  // 2. Secondary: non-DNSSEC public resolvers (workaround for custom DNS seeders like multidoge.org
+  //    whose delegated glue fails on strict 8.8.8.8 / 1.1.1.1 recursive resolvers inside some containers)
+  if (unique.length < maxPeers && seeds.length > 0) {
+    try {
+      const altResolver = new dns.Resolver({ timeout: 2000, tries: 1 });
+      altResolver.setServers(["9.9.9.10", "208.67.222.222"]);
+      const altResults = await Promise.allSettled(seeds.map((s) => altResolver.resolve4(s)));
+      for (const r of altResults) {
+        if (r.status === "fulfilled") addIps(r.value);
+      }
+    } catch {
+      // ignore fallback resolver failure
+    }
+  }
+
+  // Shuffle DNS-discovered peers for independent diversity across rounds
   for (let i = unique.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
     [unique[i], unique[j]] = [unique[j], unique[i]];
   }
+
+  // 3. Tertiary: vFixedSeeds-style fallback bootstrap peers (every returned header is still
+  //    cryptographically verified via full PoW/AuxPoW back to the hardcoded checkpoint)
+  if (unique.length < maxPeers && Array.isArray(fallbackPeers) && fallbackPeers.length > 0) {
+    const fb = fallbackPeers.slice();
+    for (let i = fb.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [fb[i], fb[j]] = [fb[j], fb[i]];
+    }
+    addIps(fb);
+  }
+
   return unique.slice(0, maxPeers);
 }
 
@@ -313,7 +374,7 @@ export async function verifyP2pHeaderChain({
 
   try {
     const startCheckpoint = loadCheckpoint(dataDir, spec.checkpoint);
-    const ips = await resolveSeedIps(spec.seeds, maxPeers);
+    const ips = await resolveSeedIps(spec.seeds, maxPeers, spec.fallbackPeers || []);
     if (ips.length === 0) {
       throw new Error(`No P2P peers resolved from DNS seeds (${spec.seeds.join(", ")})`);
     }

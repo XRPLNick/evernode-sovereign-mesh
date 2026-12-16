@@ -1,7 +1,10 @@
-# Evernode Sovereign Mesh v3.0
+# Evernode Sovereign Mesh v3.1
 
-> **Live 5-Host Evernode Mainnet Dual-Chain Proof Verified:** [`PROOF_5HOST_MAINNET.md`](./PROOF_5HOST_MAINNET.md) · [`BENCHMARKS_5HOST_MAINNET.md`](./BENCHMARKS_5HOST_MAINNET.md)  
-> One live Bitcoin Signet P2P transaction (block `#335,408`, verified locally across `100%`-synced `-assumevalid=0` `bitcoind` nodes) atomically triggered **native `4-of-5` MultiSig settlements on BOTH Xahau Testnet (`tesSUCCESS`) and Stellar Testnet (`successful: true`)** across 5 BGP-ASN-diverse Evernode Mainnet hosts while surviving a real 1-host outage (`4/5 = 80%`) and enforcing `80%` safety halt (`3/5 = 60% < 80%`) + double-layer replay protection.
+> **Live 5-Host 12-Chain Evernode Mainnet Validation Verified (`v3.1.0`):** [`VALIDATION_12CHAINS_MAINNET.md`](./VALIDATION_12CHAINS_MAINNET.md) · [`BENCHMARKS_12CHAINS_MAINNET.md`](./BENCHMARKS_12CHAINS_MAINNET.md)  
+> All **12/12 blockchains** validated simultaneously across **5 BGP-ASN-diverse Evernode Mainnet hosts (4 countries: GB, DE, SE, US)** under `80%` (`4-of-5`) HotPocket BFT consensus running **Bitcoin Core `v32.1` (`/Satoshi:32.1.0/`)** and **portable baseline `x86-64` `a16z/helios v0.12.2` (0 `SIGILL`, 0 restarts, MPT verified on 5/5 hosts)** — completing 6/6 cross-chain BFT settlements spanning all 12 chains, `attest_all_12_chains`, and a **live `4-of-5` Tri-Chain Native MultiSig settlement across XRPL Testnet (`tesSUCCESS`) + Xahau Testnet (`tesSUCCESS`) + Stellar Testnet (`successful`)** with BFT replay rejection.
+>
+> **Live 5-Host Full-Sync Bitcoin Signet Dual-Chain Proof (`v2.2.0`):** [`PROOF_5HOST_MAINNET.md`](./PROOF_5HOST_MAINNET.md) · [`BENCHMARKS_5HOST_MAINNET.md`](./BENCHMARKS_5HOST_MAINNET.md)  
+> One live Bitcoin Signet P2P transaction (block `#335,408`, verified locally across `100%`-synced `-assumevalid=0` `bitcoind` nodes) atomically triggered **native `4-of-5` MultiSig settlements on BOTH Xahau Testnet (`tesSUCCESS`) and Stellar Testnet (`successful: true`)** while surviving a real 1-host outage (`4/5 = 80%`) and enforcing `80%` safety halt (`3/5 = 60% < 80%`) + double-layer replay protection.
 
 **Independently operated, programmable multichain BFT networks on demand — powered by Evernode + HotPocket.**
 
@@ -18,7 +21,9 @@ Choose your blockchains, validator count, BFT consensus threshold, host security
 - **Honest Trust Boundaries & Reproducible Benchmarks:** Every trust assumption, threat model, competitor trade-off, and live cluster benchmark is documented and reproducible:
   - [TRUST_AND_SECURITY.md](./TRUST_AND_SECURITY.md) — Exact per-chain cryptography, weak-subjectivity checkpoints, host root-access threat model (`public` vs `pinned`), and BFT determinism guarantees.
   - [COMPETITIVE_ANALYSIS.md](./COMPETITIVE_ANALYSIS.md) — Zero-spin engineering comparison against **Tangle Blueprints**, **Chainlink CRE**, **ICP Chain Fusion**, **EigenLayer AVS**, **THORChain**, **Akash**, and **Flux**.
-  - [PROOF_5HOST_MAINNET.md](./PROOF_5HOST_MAINNET.md) — **Live 5-Host Evernode Mainnet Proof Report** (5 BGP ASNs, `100%` `-assumevalid=0` Bitcoin Signet sync, public Xahau + Stellar `4-of-5` TX hashes, real host failure, `80%` safety halt + recovery, replay drills, and full engineering disclosures).
+  - [VALIDATION_12CHAINS_MAINNET.md](./VALIDATION_12CHAINS_MAINNET.md) — **Live 5-Host 12-Chain Evernode Mainnet Validation Report (`v3.1.0`)** (5 BGP ASNs across 4 countries, Bitcoin Core `/Satoshi:32.1.0/`, zero-`SIGILL` portable Helios `v0.12.2`, 12/12 local + BFT quorum matrix, 6/6 cross-chain BFT settlements, and live `4-of-5` XRPL + Xahau + Stellar Testnet MultiSig hashes).
+  - [BENCHMARKS_12CHAINS_MAINNET.md](./BENCHMARKS_12CHAINS_MAINNET.md) — **Live 5-Host 12-Chain Evernode Mainnet WAN Benchmarks (`v3.1.0`)** (all 12/12 chains `5/5 QUORUM OK`, avg `1,986.7 MB` cgroup total RAM, `906.3 MB` disk, `12–13 MB` rotated logs, and 5-node WAN BFT latency).
+  - [PROOF_5HOST_MAINNET.md](./PROOF_5HOST_MAINNET.md) — **Live 5-Host Evernode Mainnet Full-Sync Bitcoin Proof Report** (5 BGP ASNs, `100%` `-assumevalid=0` Bitcoin Signet sync, public Xahau + Stellar `4-of-5` TX hashes, real host failure, `80%` safety halt + recovery, replay drills, and full engineering disclosures).
   - [BENCHMARKS_5HOST_MAINNET.md](./BENCHMARKS_5HOST_MAINNET.md) — **Live Evernode Mainnet WAN Benchmarks** (full cgroup total/peak/anon/cache/RSS memory, CPU, disk, `<= 20 MB` log rotation, and `4/5` WAN BFT finality p50/p95).
   - [BENCHMARKS.md](./BENCHMARKS.md) — Empirical local 3-node container measurements (verification latency, RAM/disk footprint, HotPocket BFT finality p50/p95, and crypto ops/sec).
 

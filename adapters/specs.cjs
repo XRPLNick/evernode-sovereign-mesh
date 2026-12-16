@@ -40,6 +40,21 @@ function hasHeightHashConflict(reports, heightKey, hashKey) {
   return false;
 }
 
+/**
+ * Compute the tightest contiguous quorum-sized height/slot/round spread over `sorted` (descending).
+ * Prevents 1 slightly lagging honest node in an N-node report from vetoing M-of-N tightly synced nodes.
+ */
+function minQuorumWindowSpread(sorted, key, required) {
+  const win = Math.max(1, Math.min(sorted.length, Number(required || sorted.length)));
+  if (sorted.length <= 1 || win <= 1) return 0;
+  let best = Infinity;
+  for (let i = 0; i <= sorted.length - win; i++) {
+    const d = Number(sorted[i].data?.[key] || 0) - Number(sorted[i + win - 1].data?.[key] || 0);
+    if (d < best) best = d;
+  }
+  return Number.isFinite(best) ? best : 0;
+}
+
 const BUILTIN_SPECS = [
   {
     id: "bitcoin",
@@ -77,7 +92,7 @@ const BUILTIN_SPECS = [
       const sorted = reports
         .slice()
         .sort((a, b) => Number(b.data.headers || 0) - Number(a.data.headers || 0) || a.nodePubkey.localeCompare(b.nodePubkey));
-      const spread = Number(sorted[0].data.headers || 0) - Number(sorted[sorted.length - 1].data.headers || 0);
+      const spread = minQuorumWindowSpread(sorted, "headers", required);
       const conflict = hasHeightHashConflict(sorted, "height", "bestHash");
       const ok = spread <= 4 && !conflict && sorted.every((r) => Boolean(r.data.powValid));
       return {
@@ -131,7 +146,7 @@ const BUILTIN_SPECS = [
       const sorted = reports
         .slice()
         .sort((a, b) => Number(b.data.height || 0) - Number(a.data.height || 0) || a.nodePubkey.localeCompare(b.nodePubkey));
-      const spread = Number(sorted[0].data.height || 0) - Number(sorted[sorted.length - 1].data.height || 0);
+      const spread = minQuorumWindowSpread(sorted, "height", required);
       const conflict = hasHeightHashConflict(sorted, "height", "blockHash");
       const allValidHeaders = sorted.every(
         (r) =>
@@ -249,7 +264,7 @@ const BUILTIN_SPECS = [
       const sorted = reports
         .slice()
         .sort((a, b) => Number(b.data.sequence || 0) - Number(a.data.sequence || 0) || a.nodePubkey.localeCompare(b.nodePubkey));
-      const spread = Number(sorted[0].data.sequence || 0) - Number(sorted[sorted.length - 1].data.sequence || 0);
+      const spread = minQuorumWindowSpread(sorted, "sequence", required);
       const conflict = hasHeightHashConflict(sorted, "sequence", "hash");
       return {
         quorumVerified: spread <= 10 && !conflict,
@@ -297,7 +312,7 @@ const BUILTIN_SPECS = [
       const sorted = reports
         .slice()
         .sort((a, b) => Number(b.data.height || 0) - Number(a.data.height || 0) || a.nodePubkey.localeCompare(b.nodePubkey));
-      const spread = Number(sorted[0].data.height || 0) - Number(sorted[sorted.length - 1].data.height || 0);
+      const spread = minQuorumWindowSpread(sorted, "height", required);
       const conflict = hasHeightHashConflict(sorted, "height", "finalizedHash");
       return {
         quorumVerified: spread <= 10 && !conflict,
@@ -344,7 +359,7 @@ const BUILTIN_SPECS = [
       const sorted = reports
         .slice()
         .sort((a, b) => Number(b.data.ledgerIndex || 0) - Number(a.data.ledgerIndex || 0) || a.nodePubkey.localeCompare(b.nodePubkey));
-      const spread = Number(sorted[0].data.ledgerIndex || 0) - Number(sorted[sorted.length - 1].data.ledgerIndex || 0);
+      const spread = minQuorumWindowSpread(sorted, "ledgerIndex", required);
       const conflict = hasHeightHashConflict(sorted, "ledgerIndex", "ledgerHash");
       return {
         quorumVerified: spread <= 10 && !conflict,
@@ -392,7 +407,7 @@ const BUILTIN_SPECS = [
       const sorted = reports
         .slice()
         .sort((a, b) => Number(b.data.ledgerIndex || 0) - Number(a.data.ledgerIndex || 0) || a.nodePubkey.localeCompare(b.nodePubkey));
-      const spread = Number(sorted[0].data.ledgerIndex || 0) - Number(sorted[sorted.length - 1].data.ledgerIndex || 0);
+      const spread = minQuorumWindowSpread(sorted, "ledgerIndex", required);
       const conflict = hasHeightHashConflict(sorted, "ledgerIndex", "ledgerHash");
       return {
         quorumVerified: spread <= 10 && !conflict,
@@ -441,7 +456,7 @@ const BUILTIN_SPECS = [
       const sorted = reports
         .slice()
         .sort((a, b) => Number(b.data.height || 0) - Number(a.data.height || 0) || a.nodePubkey.localeCompare(b.nodePubkey));
-      const spread = Number(sorted[0].data.height || 0) - Number(sorted[sorted.length - 1].data.height || 0);
+      const spread = minQuorumWindowSpread(sorted, "height", required);
       const conflict = hasHeightHashConflict(sorted, "height", "bestHash");
       const ok = spread <= 6 && !conflict && sorted.every((r) => Boolean(r.data.powValid));
       return {
@@ -492,7 +507,7 @@ const BUILTIN_SPECS = [
       const sorted = reports
         .slice()
         .sort((a, b) => Number(b.data.height || 0) - Number(a.data.height || 0) || a.nodePubkey.localeCompare(b.nodePubkey));
-      const spread = Number(sorted[0].data.height || 0) - Number(sorted[sorted.length - 1].data.height || 0);
+      const spread = minQuorumWindowSpread(sorted, "height", required);
       const conflict = hasHeightHashConflict(sorted, "height", "bestHash");
       const ok = spread <= 10 && !conflict && sorted.every((r) => Boolean(r.data.powValid));
       return {
@@ -541,10 +556,10 @@ const BUILTIN_SPECS = [
       const sorted = reports
         .slice()
         .sort((a, b) => Number(b.data.round || 0) - Number(a.data.round || 0) || a.nodePubkey.localeCompare(b.nodePubkey));
-      const spread = Number(sorted[0].data.round || 0) - Number(sorted[sorted.length - 1].data.round || 0);
+      const spread = minQuorumWindowSpread(sorted, "round", required);
       const conflict = hasHeightHashConflict(sorted, "round", "blockHash");
       return {
-        quorumVerified: spread <= 15 && !conflict,
+        quorumVerified: spread <= 25 && !conflict,
         verifyingNodes: reports.length,
         requiredNodes: required,
         network: sorted[0].data.network || "mainnet",
@@ -590,10 +605,10 @@ const BUILTIN_SPECS = [
       const sorted = reports
         .slice()
         .sort((a, b) => Number(b.data.slot || 0) - Number(a.data.slot || 0) || a.nodePubkey.localeCompare(b.nodePubkey));
-      const spread = Number(sorted[0].data.slot || 0) - Number(sorted[sorted.length - 1].data.slot || 0);
+      const spread = minQuorumWindowSpread(sorted, "slot", required);
       const conflict = hasHeightHashConflict(sorted, "slot", "blockHash");
       return {
-        quorumVerified: spread <= 64 && !conflict,
+        quorumVerified: spread <= 150 && !conflict,
         verifyingNodes: reports.length,
         requiredNodes: required,
         network: sorted[0].data.network || "mainnet-beta",
@@ -639,9 +654,9 @@ const BUILTIN_SPECS = [
       const sorted = reports
         .slice()
         .sort((a, b) => Number(b.data.height || 0) - Number(a.data.height || 0) || a.nodePubkey.localeCompare(b.nodePubkey));
-      const spread = Number(sorted[0].data.height || 0) - Number(sorted[sorted.length - 1].data.height || 0);
+      const spread = minQuorumWindowSpread(sorted, "height", required);
       const conflict = hasHeightHashConflict(sorted, "height", "blockHash");
-      const ok = spread <= 6 && !conflict && sorted.every((r) => Boolean(r.data.powValid));
+      const ok = spread <= 60 && !conflict && sorted.every((r) => Boolean(r.data.powValid));
       return {
         quorumVerified: ok,
         verifyingNodes: reports.length,

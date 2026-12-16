@@ -253,22 +253,36 @@ export async function runMeshBenchmark({
   const appLatencies = [];
   let lastAppCertId = null;
   let appSigners = 0;
-  const chosenAction = appActions.includes("attest_all_12_chains")
-    ? "attest_all_12_chains"
-    : appActions.includes("record_attestation")
-    ? "record_attestation"
-    : appActions.includes("authorize_multichain_release")
-    ? "authorize_multichain_release"
-    : appActions.includes("configure_vaults")
-    ? "configure_vaults"
-    : appActions[0] || null;
+  const liveVaults = primary.consensus?.appState?.vaults || null;
+  const chosenAction =
+    appActions.includes("configure_trichain_vaults") && liveVaults?.xrplVaultAddress
+      ? "configure_trichain_vaults"
+      : appActions.includes("attest_all_12_chains")
+      ? "attest_all_12_chains"
+      : appActions.includes("record_attestation")
+      ? "record_attestation"
+      : appActions.includes("authorize_multichain_release")
+      ? "authorize_multichain_release"
+      : appActions.includes("configure_vaults")
+      ? "configure_vaults"
+      : appActions[0] || null;
 
   if (chosenAction) {
-    const liveVaults = primary.consensus?.appState?.vaults || null;
     for (let i = 0; i < rounds; i++) {
       const t0 = performance.now();
       const params =
-        chosenAction === "authorize_multichain_release"
+        chosenAction === "configure_trichain_vaults" && liveVaults
+          ? {
+              xrplVaultAddress: liveVaults.xrplVaultAddress,
+              xrplNextSequence: liveVaults.xrplNextSequence,
+              xahauVaultAddress: liveVaults.xahauVaultAddress,
+              xahauNextSequence: liveVaults.xahauNextSequence,
+              xahauNetworkId: liveVaults.xahauNetworkId,
+              stellarVaultPublicKey: liveVaults.stellarVaultPublicKey,
+              stellarNextSequence: liveVaults.stellarNextSequence,
+              stellarNetworkPassphrase: liveVaults.stellarNetworkPassphrase,
+            }
+          : chosenAction === "authorize_multichain_release"
           ? {
               amount: 50 + i,
               recipient: "r3qWXmpXcD7Q7VVf7uzrJcLejdf34W5RrJ",
@@ -292,16 +306,27 @@ export async function runMeshBenchmark({
                 stellarNextSequence: "1",
               }
           : { note: `benchmark-${i + 1}` };
-      const res = await fetchJson(
-        `${cleanUrls[0]}/api/app-call`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: chosenAction, params }),
-        },
-        45000
-      );
-      const dt = performance.now() - t0;
+      let res = null;
+      let dt = 0;
+      for (let attempt = 1; attempt <= 5; attempt++) {
+        const tAttempt = performance.now();
+        res = await fetchJson(
+          `${cleanUrls[0]}/api/app-call`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: chosenAction, params }),
+          },
+          45000
+        );
+        dt = performance.now() - tAttempt;
+        if (res.ok && res.body?.ok) break;
+        if (res.body?.error === "not_all_12_chains_verified" && attempt < 5) {
+          await new Promise((r) => setTimeout(r, 6000));
+          continue;
+        }
+        break;
+      }
       if (!res.ok || !res.body?.ok) {
         throw new Error(`POST /api/app-call round ${i + 1} failed: ${JSON.stringify(res.body)}`);
       }
@@ -311,18 +336,24 @@ export async function runMeshBenchmark({
     }
   }
 
-  // 5. Verify post-benchmark cross-node replication consistency across all nodes
-  await new Promise((r) => setTimeout(r, 3000));
-  const postStatuses = await Promise.all(cleanUrls.map((u) => fetchJson(`${u}/api/status`, {}, 10000).then((r) => r.body)));
-
-  const coordReplicatedAll = Boolean(
-    lastCoordCertId &&
-      postStatuses.every((st) => st.consensus?.settlements?.some((s) => s.certificateId === lastCoordCertId))
-  );
-  const appReplicatedAll = Boolean(
-    !lastAppCertId ||
-      postStatuses.every((st) => st.consensus?.appCertificates?.some((c) => c.certificateId === lastAppCertId))
-  );
+  // 5. Verify post-benchmark cross-node replication consistency across all nodes (allow WAN supervisor poll interval)
+  let postStatuses = [];
+  let coordReplicatedAll = false;
+  let appReplicatedAll = false;
+  const replDeadline = Date.now() + 20000;
+  while (Date.now() < replDeadline) {
+    await new Promise((r) => setTimeout(r, 2500));
+    postStatuses = await Promise.all(cleanUrls.map((u) => fetchJson(`${u}/api/status`, {}, 10000).then((r) => r.body)));
+    coordReplicatedAll = Boolean(
+      lastCoordCertId &&
+        postStatuses.every((st) => st.consensus?.settlements?.some((s) => s.certificateId === lastCoordCertId))
+    );
+    appReplicatedAll = Boolean(
+      !lastAppCertId ||
+        postStatuses.every((st) => st.consensus?.appCertificates?.some((c) => c.certificateId === lastAppCertId))
+    );
+    if (coordReplicatedAll && appReplicatedAll) break;
+  }
 
   // 6. Resource footprint across all nodes (post-benchmark — full cgroup v2 breakdown + per-process VmRSS)
   const resourcesPerNode = postStatuses.map((st, idx) => ({

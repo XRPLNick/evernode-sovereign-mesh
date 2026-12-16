@@ -27,6 +27,7 @@ import {
   buildXahaudDaemonSpec,
   maybeLoadBitcoinAssumeUtxo,
 } from "../container/daemons.mjs";
+import { resolveSeedIps } from "../container/p2p-spv.mjs";
 import {
   BUILTIN_CHAIN_IDS,
   computeRecommendedHostResources,
@@ -658,4 +659,128 @@ test("v3.1 all-12-chains-mainnet validator app verifies 12/12 chains, preserves 
   );
   assert.equal(replayTri.ok, false);
   assert.equal(replayTri.error, "replay_detected_trigger_already_settled");
+});
+
+test("v3.1 hardening: resolveSeedIps fallbackPeers & 20%->60%->80% activate_cluster_unl ladder", async () => {
+  // 1. resolveSeedIps must fall back to fallbackPeers when DNS seeds do not resolve
+  const fallback = ["198.51.100.1", "198.51.100.2", "198.51.100.3", "198.51.100.4"];
+  const ips = await resolveSeedIps(["nonexistent.invalid"], 3, fallback);
+  assert.equal(ips.length, 3);
+  assert.ok(ips.every((ip) => fallback.includes(ip)));
+
+  // 1b. Sliding-window quorum spread: 4 tightly synced Solana validators + 1 lagging 5th MUST pass 4-of-5 (80%)
+  const solVals = Array.from({ length: 5 }, () => generateHpKeypair());
+  const solUnl = solVals.map((v) => v.publicKeyHex).sort();
+  const solSlots = [1019, 1015, 1010, 1000, 820]; // 4 within 19 slots, 5th lags by 199 slots (> 150)
+  const solAtts = solVals.map((kp, idx) => {
+    const attestation = {
+      nodePubkey: kp.publicKeyHex,
+      lclSeqNo: 200,
+      timestamp: 1797412000000,
+      chains: {
+        solana: { verified: true, network: "mainnet-beta", slot: solSlots[idx], epoch: 780, blockHash: `hash-${solSlots[idx]}`, quorumSources: 2 },
+      },
+    };
+    return { attestation, signature: signWithHpKey(canonicalJson(attestation), kp.privateKeyHex) };
+  });
+  const solQuorum = evaluateQuorumAttestations(solAtts, solUnl, { chains: ["solana"], thresholdPct: 80 });
+  assert.equal(solQuorum.chains.solana.quorumVerified, true);
+  assert.equal(solQuorum.chains.solana.spreadSlots, 19);
+
+  // 2. activate_cluster_unl with midThreshold=60 steps deterministically 20% -> 60% -> 80%
+  const { sovereignMeshContract } = require("../contract/index.js");
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "smesh-ladder-"));
+  const stateDir = path.join(tmpRoot, "state");
+  const patchPath = path.join(tmpRoot, "patch.cfg");
+  const prevCwd = process.cwd();
+  const prevOwner = process.env.OWNER_PUBKEY;
+  try {
+    fs.mkdirSync(stateDir, { recursive: true });
+    const owner = generateHpKeypair();
+    const validators = Array.from({ length: 5 }, () => generateHpKeypair());
+    const targetUnl = validators.map((v) => v.publicKeyHex).sort();
+    fs.writeFileSync(
+      patchPath,
+      JSON.stringify({ bin_path: "/usr/bin/node", bin_args: "contract/index.js", version: "3.1.0", unl: [targetUnl[0]], consensus: { mode: "private", roundtime: 4000, stage_slice: 25, threshold: 20 } })
+    );
+    process.chdir(stateDir);
+    process.env.OWNER_PUBKEY = owner.publicKeyHex;
+
+    const payload = {
+      contractId: "ladder-test",
+      unl: targetUnl,
+      tempThreshold: 20,
+      midThreshold: 60,
+      midAfterLedgers: 4,
+      finalThreshold: 80,
+      finalizeAfterLedgers: 10,
+      roundtime: 4000,
+      nonce: "ladder-1",
+      timestamp: 1797412000000,
+    };
+    const out = [];
+    await sovereignMeshContract({
+      readonly: false,
+      lclSeqNo: 100,
+      lclHash: "h100",
+      timestamp: 1797412000000,
+      publicKey: targetUnl[0],
+      unl: { list: () => [{ publicKey: targetUnl[0] }], onMessage: () => {}, send: async () => {} },
+      users: {
+        list: () => [
+          {
+            inputs: [
+              JSON.stringify({
+                cmd: "activate_cluster_unl",
+                payload,
+                signature: signWithHpKey(canonicalJson(payload), owner.privateKeyHex),
+              }),
+            ],
+            send: async (m) => out.push(m),
+          },
+        ],
+        read: async (x) => x,
+      },
+    });
+    assert.equal(out[0].ok, true);
+    assert.equal(out[0].midThreshold, 60);
+    assert.equal(out[0].midAtLcl, 104);
+    assert.equal(out[0].finalizeAtLcl, 110);
+    assert.equal(JSON.parse(fs.readFileSync(patchPath, "utf8")).consensus.threshold, 20);
+
+    // At LCL 104, threshold deterministically steps to 60%
+    await sovereignMeshContract({
+      readonly: false,
+      lclSeqNo: 104,
+      lclHash: "h104",
+      timestamp: 1797412016000,
+      publicKey: targetUnl[0],
+      unl: { list: () => targetUnl.map((publicKey) => ({ publicKey })), onMessage: () => {}, send: async () => {} },
+      users: { list: () => [], read: async (x) => x },
+    });
+    assert.equal(JSON.parse(fs.readFileSync(patchPath, "utf8")).consensus.threshold, 60);
+    const midState = JSON.parse(fs.readFileSync(path.join(stateDir, "mesh-consensus.json"), "utf8"));
+    assert.equal(midState.activePatchThreshold, 60);
+    assert.equal(midState.pendingThresholdFinalize.midApplied, true);
+
+    // At LCL 110, threshold deterministically locks to 80% and clears pendingThresholdFinalize
+    await sovereignMeshContract({
+      readonly: false,
+      lclSeqNo: 110,
+      lclHash: "h110",
+      timestamp: 1797412040000,
+      publicKey: targetUnl[0],
+      unl: { list: () => targetUnl.map((publicKey) => ({ publicKey })), onMessage: () => {}, send: async () => {} },
+      users: { list: () => [], read: async (x) => x },
+    });
+    assert.equal(JSON.parse(fs.readFileSync(patchPath, "utf8")).consensus.threshold, 80);
+    const finState = JSON.parse(fs.readFileSync(path.join(stateDir, "mesh-consensus.json"), "utf8"));
+    assert.equal(finState.activePatchThreshold, 80);
+    assert.equal(finState.pendingThresholdFinalize, undefined);
+  } finally {
+    process.chdir(prevCwd);
+    if (prevOwner === undefined) delete process.env.OWNER_PUBKEY;
+    else process.env.OWNER_PUBKEY = prevOwner;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });

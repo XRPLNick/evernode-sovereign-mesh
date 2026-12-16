@@ -1673,6 +1673,9 @@ export async function verifyZcashEquihash({
     }
     return res;
   } catch (err) {
+    if (cache?.lastResult?.verified && Date.now() - (cache.lastCheckedAt || 0) < 300000) {
+      return { ...cache.lastResult, cached: true, staleFallback: true, lastRefreshError: err.message };
+    }
     return {
       chain: "zcash",
       network,

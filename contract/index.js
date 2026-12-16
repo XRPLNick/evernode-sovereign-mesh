@@ -892,23 +892,39 @@ const sovereignMeshContract = async (ctx) => {
   }
   let stateDirty = false;
 
-  // Phase C deterministic threshold lock-in across all UNL validators at the exact scheduled ledger height
-  if (
-    !ctx.readonly &&
-    state.pendingThresholdFinalize &&
-    Number(ctx.lclSeqNo || 0) >= Number(state.pendingThresholdFinalize.activateAtLcl || 0)
-  ) {
+  // Phase C deterministic threshold lock-in across all UNL validators at the exact scheduled ledger heights
+  // Supports optional intermediate majority step (e.g. 20% -> 60% -> 80%) so lagging followers sync via majority
+  // consensus before supermajority lock-in, preventing 3-vs-2 deadlock splits.
+  if (!ctx.readonly && state.pendingThresholdFinalize) {
     const fin = state.pendingThresholdFinalize;
-    writeCanonicalPatchCfg({
-      unl: fin.unl,
-      roundtime: fin.roundtime,
-      threshold: fin.finalThreshold,
-    });
-    state.unl = fin.unl.slice().sort();
-    state.thresholdPct = Number(fin.finalThreshold);
-    state.activePatchThreshold = Number(fin.finalThreshold);
-    delete state.pendingThresholdFinalize;
-    stateDirty = true;
+    const curLcl = Number(ctx.lclSeqNo || 0);
+    if (
+      fin.midThreshold &&
+      !fin.midApplied &&
+      curLcl >= Number(fin.midAtLcl || 0) &&
+      curLcl < Number(fin.activateAtLcl || 0)
+    ) {
+      writeCanonicalPatchCfg({
+        unl: fin.unl,
+        roundtime: fin.roundtime,
+        threshold: fin.midThreshold,
+      });
+      state.unl = fin.unl.slice().sort();
+      state.activePatchThreshold = Number(fin.midThreshold);
+      fin.midApplied = true;
+      stateDirty = true;
+    } else if (curLcl >= Number(fin.activateAtLcl || 0)) {
+      writeCanonicalPatchCfg({
+        unl: fin.unl,
+        roundtime: fin.roundtime,
+        threshold: fin.finalThreshold,
+      });
+      state.unl = fin.unl.slice().sort();
+      state.thresholdPct = Number(fin.finalThreshold);
+      state.activePatchThreshold = Number(fin.finalThreshold);
+      delete state.pendingThresholdFinalize;
+      stateDirty = true;
+    }
   }
 
   // 2. Process deterministic user inputs (read-only OR consensus)
@@ -1110,6 +1126,12 @@ const sovereignMeshContract = async (ctx) => {
             : finalThreshold;
         const roundtime = Number(payload.roundtime || meshConfig.consensus?.roundtimeMs || 2000);
         const finalizeAfterLedgers = Math.max(2, Number(payload.finalizeAfterLedgers || 6));
+        const rawMidThreshold = payload.midThreshold !== undefined ? Number(payload.midThreshold) : 0;
+        const hasMidStep =
+          sortedUnl.length > 1 && rawMidThreshold > tempThreshold && rawMidThreshold < finalThreshold;
+        const midAfterLedgers = hasMidStep
+          ? Math.max(2, Math.min(finalizeAfterLedgers - 2, Number(payload.midAfterLedgers || Math.floor(finalizeAfterLedgers / 2))))
+          : 0;
 
         writeCanonicalPatchCfg({
           unl: sortedUnl,
@@ -1118,12 +1140,20 @@ const sovereignMeshContract = async (ctx) => {
         });
         state.unl = sortedUnl;
         state.activePatchThreshold = tempThreshold;
+        const baseLcl = Number(ctx.lclSeqNo || 0);
         if (tempThreshold !== finalThreshold) {
           state.pendingThresholdFinalize = {
             unl: sortedUnl,
             finalThreshold,
             roundtime,
-            activateAtLcl: Number(ctx.lclSeqNo || 0) + finalizeAfterLedgers,
+            activateAtLcl: baseLcl + finalizeAfterLedgers,
+            ...(hasMidStep
+              ? {
+                  midThreshold: rawMidThreshold,
+                  midAtLcl: baseLcl + midAfterLedgers,
+                  midApplied: false,
+                }
+              : {}),
           };
         } else {
           delete state.pendingThresholdFinalize;
@@ -1134,8 +1164,9 @@ const sovereignMeshContract = async (ctx) => {
           cmd: "activate_cluster_unl",
           unlSize: sortedUnl.length,
           tempThreshold,
+          ...(hasMidStep ? { midThreshold: rawMidThreshold, midAtLcl: baseLcl + midAfterLedgers } : {}),
           finalThreshold,
-          finalizeAtLcl: state.pendingThresholdFinalize?.activateAtLcl || Number(ctx.lclSeqNo || 0),
+          finalizeAtLcl: state.pendingThresholdFinalize?.activateAtLcl || baseLcl,
         });
         continue;
       }

@@ -78,17 +78,59 @@ async function fetchJson(url, opts = {}, timeoutMs = 20000) {
   return { ok: res.ok, status: res.status, body };
 }
 
+const getNodeUrl = (n) =>
+  String(n.httpBase || n.httpUrl || n.url || `http://${n.domain}:${n.gpTcpPort1}`).replace(/\/+$/, "");
+const getNodeLabel = (n) => String(n.nodeLabel || `node-${n.index}`);
+
 async function fetchClusterStatuses(nodes) {
   return Promise.all(
     nodes.map(async (n) => {
       try {
-        const r = await fetchJson(`${n.httpUrl.replace(/\/+$/, "")}/api/status`, {}, 12000);
+        const r = await fetchJson(`${getNodeUrl(n)}/api/status`, {}, 12000);
         return { node: n, reachable: r.ok, httpStatus: r.status, status: r.ok ? r.body : null };
       } catch (err) {
         return { node: n, reachable: false, error: err.message, status: null };
       }
     })
   );
+}
+
+async function waitForReplication(nodes, predicate, timeoutMs = 25000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const postSt = await fetchClusterStatuses(nodes);
+    if (postSt.every((s) => s.reachable && s.status && predicate(s.status))) {
+      return true;
+    }
+    await sleep(2500);
+  }
+  return false;
+}
+
+async function postAppCallWithTransientRetry(url, bodyObj, { maxAttempts = 5, retryDelayMs = 6000 } = {}) {
+  let lastRes = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const res = await fetchJson(
+      url,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(bodyObj),
+      },
+      45000
+    );
+    lastRes = res;
+    if (res.ok && res.body?.ok) return res;
+    if (res.body?.error === "not_all_12_chains_verified" && attempt < maxAttempts) {
+      console.log(
+        `  [retry ${attempt}/${maxAttempts}] transient chain spread (${JSON.stringify(res.body.details || {})}); retrying in ${retryDelayMs / 1000}s...`
+      );
+      await sleep(retryDelayMs);
+      continue;
+    }
+    return res;
+  }
+  return lastRes;
 }
 
 function formatChainAnchor(id, c) {
@@ -239,7 +281,7 @@ async function main() {
   const cluster = JSON.parse(fs.readFileSync(args.cluster, "utf8"));
   const nodes = cluster.nodes || [];
   if (nodes.length === 0) throw new Error("No nodes found in cluster JSON");
-  const urls = nodes.map((n) => n.httpUrl.replace(/\/+$/, ""));
+  const urls = nodes.map((n) => getNodeUrl(n));
 
   console.log(`\n=== Sovereign Mesh v3.1 — Systematic 12-Chain Mainnet Validation (${nodes.length} hosts) ===`);
 
@@ -250,14 +292,15 @@ async function main() {
   while (Date.now() < deadline) {
     statuses = await fetchClusterStatuses(nodes);
     const lines = statuses.map((s) => {
-      if (!s.reachable) return `${s.node.nodeLabel}=DOWN(${s.error || s.httpStatus})`;
+      const label = getNodeLabel(s.node);
+      if (!s.reachable) return `${label}=DOWN(${s.error || s.httpStatus})`;
       const st = s.status;
       const lc = st.localChains?.chains || {};
       const missing = BUILTIN_CHAIN_IDS.filter((c) => !lc[c]?.verified);
       const qv = st.consensus?.quorum?.quorumChainsVerified ?? 0;
       const btcSub = lc.bitcoin?.daemonSubversion || "?";
       const ethMpt = Boolean(lc.ethereum?.mptProofVerified);
-      return `${s.node.nodeLabel}:v=${st.version},lcl=#${st.hotpocket?.lclSeqNo}(${st.hotpocket?.voteStatus}),loc=${12 - missing.length}/12,q=${qv}/12,btc=${btcSub},ethMpt=${ethMpt}${missing.length ? `,wait=[${missing.join(",")}]` : ""}`;
+      return `${label}:v=${st.version},lcl=#${st.hotpocket?.lclSeqNo}(${st.hotpocket?.voteStatus}),loc=${12 - missing.length}/12,q=${qv}/12,btc=${btcSub},ethMpt=${ethMpt}${missing.length ? `,wait=[${missing.join(",")}]` : ""}`;
     });
     console.log(`[${new Date().toISOString()}] ${lines.join(" | ")}`);
 
@@ -290,18 +333,19 @@ async function main() {
   const requiredQuorum = Math.max(1, Math.ceil((thresholdPct / 100) * unl.length));
 
   const hostSummaries = statuses.map((s) => {
+    const label = getNodeLabel(s.node);
     const st = s.status;
     const btcSub = String(st.localChains?.chains?.bitcoin?.daemonSubversion || "");
-    const heliosRestarts = Number(st.processes?.helios?.restarts || 0);
+    const heliosRestarts = Number(st.processes?.helios?.restartCount ?? st.processes?.helios?.restarts ?? 0);
     const ethMpt = Boolean(st.localChains?.chains?.ethereum?.mptProofVerified);
     if (!/Satoshi:32\.1/.test(btcSub)) {
-      throw new Error(`Host ${s.node.nodeLabel} is not running Bitcoin Core v32.1 (got "${btcSub}")`);
+      throw new Error(`Host ${label} is not running Bitcoin Core v32.1 (got "${btcSub}")`);
     }
     if (heliosRestarts !== 0 || !ethMpt) {
-      throw new Error(`Host ${s.node.nodeLabel} Helios health check failed (restarts=${heliosRestarts}, mpt=${ethMpt})`);
+      throw new Error(`Host ${label} Helios health check failed (restarts=${heliosRestarts}, mpt=${ethMpt})`);
     }
     return {
-      nodeLabel: s.node.nodeLabel,
+      nodeLabel: label,
       domain: s.node.domain,
       country: s.node.country || "",
       asn: s.node.asn || "",
@@ -360,13 +404,14 @@ async function main() {
       throw new Error(`POST /api/coordinate ${pair.sourceChain}->${pair.targetChain} failed: ${JSON.stringify(res.body)}`);
     }
     const cert = res.body.certificate;
-    await sleep(1500);
-    const postSt = await fetchClusterStatuses(nodes);
-    const replicatedAllNodes = postSt.every((s) =>
-      s.status?.consensus?.settlements?.some((x) => x.certificateId === cert.certificateId)
+    const certLcl = Number(cert.committedAtLclSeq ?? cert.lclSeqNo ?? 0);
+    const replicatedAllNodes = await waitForReplication(
+      nodes,
+      (st) => Boolean(st.consensus?.settlements?.some((x) => x.certificateId === cert.certificateId)),
+      25000
     );
     console.log(
-      `  ✓ ${pair.sourceChain} -> ${pair.targetChain}: cert=${cert.certificateId} signers=${cert.verifiedSignerCount}/${unl.length} LCL=#${cert.lclSeqNo} replicated=${replicatedAllNodes} (${latencyMs}ms)`
+      `  ✓ ${pair.sourceChain} -> ${pair.targetChain}: cert=${cert.certificateId} signers=${cert.verifiedSignerCount}/${unl.length} LCL=#${certLcl} replicated=${replicatedAllNodes} (${latencyMs}ms)`
     );
     if (!replicatedAllNodes) {
       throw new Error(`Certificate ${cert.certificateId} did not replicate across all ${nodes.length} nodes`);
@@ -376,7 +421,7 @@ async function main() {
       targetChain: pair.targetChain,
       certificateId: cert.certificateId,
       verifiedSignerCount: Number(cert.verifiedSignerCount || 0),
-      lclSeqNo: Number(cert.lclSeqNo || 0),
+      lclSeqNo: certLcl,
       replicatedAllNodes,
       latencyMs,
     });
@@ -384,26 +429,18 @@ async function main() {
 
   // Phase 4: Custom 12-chain app call `attest_all_12_chains`
   console.log("\n--- Phase 4: Executing Custom App Call `attest_all_12_chains` ---");
-  const attRes = await fetchJson(
-    `${urls[0]}/api/app-call`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        action: "attest_all_12_chains",
-        params: { note: "Evernode Mainnet v3.1 systematic 12-chain validation" },
-      }),
-    },
-    45000
-  );
+  const attRes = await postAppCallWithTransientRetry(`${urls[0]}/api/app-call`, {
+    action: "attest_all_12_chains",
+    params: { note: "Evernode Mainnet v3.1 systematic 12-chain validation" },
+  });
   if (!attRes.ok || !attRes.body?.ok || !attRes.body?.certificate?.certificateId) {
     throw new Error(`attest_all_12_chains failed: ${JSON.stringify(attRes.body)}`);
   }
   const attCert = attRes.body.certificate;
-  await sleep(2000);
-  const postAtt = await fetchClusterStatuses(nodes);
-  const attReplicated = postAtt.every((s) =>
-    s.status?.consensus?.appCertificates?.some((c) => c.certificateId === attCert.certificateId)
+  const attReplicated = await waitForReplication(
+    nodes,
+    (st) => Boolean(st.consensus?.appCertificates?.some((c) => c.certificateId === attCert.certificateId)),
+    25000
   );
   if (!attReplicated) throw new Error(`App attestation ${attCert.certificateId} failed to replicate across all nodes`);
   console.log(
@@ -458,26 +495,22 @@ async function main() {
     stellarDestination: stellarVault.recipientPublicKey,
     stellarAmountStroops: "50000000",
   };
-  const authRes = await fetchJson(
-    `${urls[0]}/api/app-call`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        action: "authorize_trichain_testnet_settlement",
-        params: settleParams,
-      }),
-    },
-    45000
-  );
+  const authRes = await postAppCallWithTransientRetry(`${urls[0]}/api/app-call`, {
+    action: "authorize_trichain_testnet_settlement",
+    params: settleParams,
+  });
   if (!authRes.ok || !authRes.body?.ok || !authRes.body?.certificate?.certificateId) {
     throw new Error(`authorize_trichain_testnet_settlement failed: ${JSON.stringify(authRes.body)}`);
   }
   const triCert = authRes.body.certificate;
   console.log(`  ✓ authorize_trichain_testnet_settlement committed: cert=${triCert.certificateId} payloads=${triCert.result?.settlementPayloads?.length}`);
 
-  // Wait briefly for hpfs replication before collecting validator co-signatures
-  await sleep(3000);
+  // Wait for hpfs replication across all hosts before collecting validator co-signatures
+  await waitForReplication(
+    nodes,
+    (st) => Boolean(st.consensus?.appCertificates?.some((c) => c.certificateId === triCert.certificateId)),
+    25000
+  );
   const broadcasts = await collectAndBroadcastCertificateSettlements({
     validatorUrls: urls,
     certificate: triCert,
