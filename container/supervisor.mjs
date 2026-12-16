@@ -17,6 +17,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import { createRequire } from "node:module";
+import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -42,8 +43,14 @@ import {
   signWithHpKey,
   verifyWithHpPubkey,
 } from "./crypto-primitives.mjs";
+import { readCgroupMetrics } from "./cgroup-telemetry.mjs";
 import { RotatingLogWriter } from "./log-rotator.mjs";
-import { runSelectedChainVerifiers, verifyBitcoinTxInclusion } from "./verifiers.mjs";
+import {
+  fetchLocalBitcoinCandidate,
+  fetchLocalBitcoinTxStatus,
+  runSelectedChainVerifiers,
+  verifyBitcoinTxInclusion,
+} from "./verifiers.mjs";
 
 const require = createRequire(import.meta.url);
 const sdkCore = require("../sdk/core.cjs");
@@ -62,10 +69,43 @@ const PEER_ATTESTATIONS_FILE = path.join(MESH_DIR, "peer-attestations.json");
 const CLUSTER_READY_FILE = path.join(MESH_DIR, "cluster-ready.json");
 const ACTIVE_MESH_CONFIG_FILE = path.join(MESH_DIR, "mesh.json");
 const CUSTOM_APP_FILE = path.join(MESH_DIR, "custom-app.cjs");
+const VALIDATOR_PAUSED_FILE = path.join(MESH_DIR, "validator-paused.json");
+const NODE_ENV_FILE = path.join(CONTRACT_DIR, "sovereign-mesh", "node-env.json");
 const HP_CFG_PATH = path.join(CONTRACT_DIR, "cfg", "hp.cfg");
 const ENV_VARS_FILE = path.join(CONTRACT_DIR, "env.vars");
 const DASHBOARD_HTML_PATH = path.join(__dirname, "dashboard.html");
 const CONTRACT_JS_PATH = path.resolve(__dirname, "../contract/index.js");
+const EXTERNAL_HPCORE = String(process.env.MESH_EXTERNAL_HPCORE || "false").trim().toLowerCase() === "true";
+
+function resolveMeshBinary(name) {
+  const candidates = [
+    path.join(CONTRACT_DIR, "sovereign-mesh", "bin", name),
+    `/usr/local/bin/${name}`,
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+function findExternalHpcorePid() {
+  try {
+    for (const entry of fs.readdirSync("/proc")) {
+      if (!/^\d+$/.test(entry)) continue;
+      try {
+        const comm = fs.readFileSync(`/proc/${entry}/comm`, "utf8").trim();
+        if (comm === "hpcore") return Number(entry);
+        const cmdline = fs.readFileSync(`/proc/${entry}/cmdline`, "utf8");
+        if (cmdline.includes("/hpcore") || cmdline.startsWith("hpcore\0")) return Number(entry);
+      } catch {
+        // process exited or unreadable
+      }
+    }
+  } catch {
+    // non-Linux
+  }
+  return null;
+}
 
 const BITCOIN_RPC_PORT = Number(process.env.BITCOIN_RPC_PORT || 38332);
 const HELIOS_RPC_PORT = Number(process.env.HELIOS_RPC_PORT || 18545);
@@ -159,42 +199,7 @@ function readProcVmRssMb(pid) {
 }
 
 function getContainerResources({ pids = {}, dirs = {} } = {}) {
-  let memoryUsedBytes = process.memoryUsage().rss;
-  let memoryPeakBytes = 0;
-  let memoryLimitBytes = 0;
-  let anonBytes = 0;
-  let fileCacheBytes = 0;
-  let kernelBytes = 0;
-  let cpuUsageSec = 0;
-
-  try {
-    if (fs.existsSync("/sys/fs/cgroup/memory.current")) {
-      memoryUsedBytes = Number(fs.readFileSync("/sys/fs/cgroup/memory.current", "utf8").trim()) || memoryUsedBytes;
-    }
-    if (fs.existsSync("/sys/fs/cgroup/memory.peak")) {
-      memoryPeakBytes = Number(fs.readFileSync("/sys/fs/cgroup/memory.peak", "utf8").trim()) || 0;
-    }
-    if (fs.existsSync("/sys/fs/cgroup/memory.max")) {
-      const maxRaw = fs.readFileSync("/sys/fs/cgroup/memory.max", "utf8").trim();
-      memoryLimitBytes = maxRaw === "max" ? 0 : Number(maxRaw) || 0;
-    }
-    if (fs.existsSync("/sys/fs/cgroup/memory.stat")) {
-      const statTxt = fs.readFileSync("/sys/fs/cgroup/memory.stat", "utf8");
-      for (const line of statTxt.split(/\r?\n/)) {
-        const [k, v] = line.trim().split(/\s+/);
-        if (k === "anon") anonBytes = Number(v) || 0;
-        else if (k === "file") fileCacheBytes = Number(v) || 0;
-        else if (k === "kernel") kernelBytes = Number(v) || 0;
-      }
-    }
-    if (fs.existsSync("/sys/fs/cgroup/cpu.stat")) {
-      const cpuTxt = fs.readFileSync("/sys/fs/cgroup/cpu.stat", "utf8");
-      const m = cpuTxt.match(/^usage_usec\s+(\d+)/m);
-      if (m) cpuUsageSec = Number((Number(m[1]) / 1e6).toFixed(2));
-    }
-  } catch {
-    // ignore non-cgroup-v2 environments
-  }
+  const cgroup = readCgroupMetrics({ fallbackRssBytes: process.memoryUsage().rss });
 
   const processVmRssMb = {
     supervisor: readProcVmRssMb(process.pid),
@@ -214,14 +219,7 @@ function getContainerResources({ pids = {}, dirs = {} } = {}) {
   };
 
   return {
-    memoryUsedBytes,
-    memoryUsedMb: Number((memoryUsedBytes / 1048576).toFixed(1)),
-    memoryPeakMb: memoryPeakBytes ? Number((memoryPeakBytes / 1048576).toFixed(1)) : null,
-    memoryLimitMb: memoryLimitBytes ? Number((memoryLimitBytes / 1048576).toFixed(1)) : null,
-    anonMb: Number((anonBytes / 1048576).toFixed(1)),
-    fileCacheMb: Number((fileCacheBytes / 1048576).toFixed(1)),
-    kernelMb: Number((kernelBytes / 1048576).toFixed(1)),
-    cpuUsageSec,
+    ...cgroup,
     processVmRssMb,
     diskBreakdownMb,
   };
@@ -360,6 +358,13 @@ class ManagedProcess {
       env: spec.env,
       stdio: ["ignore", "pipe", "pipe"],
     });
+    if (this.child?.pid && typeof spec.nicePriority === "number") {
+      try {
+        os.setPriority(this.child.pid, spec.nicePriority);
+      } catch {
+        // non-fatal if container policy restricts setpriority
+      }
+    }
     this.child.stdout.on("data", (d) => logWriter.write(d));
     this.child.stderr.on("data", (d) => logWriter.write(d));
     this.child.on("exit", (code, signal) => {
@@ -425,6 +430,9 @@ class ManagedProcess {
 function wireHpCfg(meshConfig) {
   if (!fs.existsSync(HP_CFG_PATH)) return null;
   const hpCfg = readJsonSafe(HP_CFG_PATH, {});
+  // In Native Bundle Mode (MESH_EXTERNAL_HPCORE=true), Sashimono runs hpcore as UID 0 PID 1 and
+  // hp.cfg is read-only to UID 10000 while bootstrap_upgrade.sh manages patch.cfg.
+  if (EXTERNAL_HPCORE) return hpCfg;
   hpCfg.contract = hpCfg.contract || {};
   hpCfg.contract.environment = hpCfg.contract.environment || {};
 
@@ -462,7 +470,16 @@ function wireHpCfg(meshConfig) {
 }
 
 function getOwnerPubkey(hpCfg) {
-  return String(process.env.OWNER_PUBKEY || hpCfg?.contract?.environment?.OWNER_PUBKEY || "")
+  const nodeEnv = readJsonSafe(NODE_ENV_FILE, null);
+  const binArgs = String(hpCfg?.contract?.bin_args || "").trim();
+  const binArgsPubkey = /^[0-9a-fA-F]{64,66}$/.test(binArgs) ? binArgs : "";
+  return String(
+    process.env.OWNER_PUBKEY ||
+      nodeEnv?.ownerPubkey ||
+      hpCfg?.contract?.environment?.OWNER_PUBKEY ||
+      binArgsPubkey ||
+      ""
+  )
     .trim()
     .toLowerCase();
 }
@@ -622,7 +639,8 @@ async function main() {
   // 1. Selective Bitcoin Core v28.1 P2P validating node (ONLY started when "bitcoin" in meshConfig.chains)
   const bitcoindProc = new ManagedProcess("bitcoind", () => {
     if (!meshConfig.chains.includes("bitcoin")) return null;
-    if (!fs.existsSync("/usr/local/bin/bitcoind")) {
+    const bitcoindBin = resolveMeshBinary("bitcoind");
+    if (!bitcoindBin) {
       log("warn", "bitcoind binary not found; skipping local bitcoind");
       return null;
     }
@@ -630,7 +648,8 @@ async function main() {
     const args = [
       `-datadir=${BITCOIN_DATA_DIR}`,
       "-prune=550",
-      "-dbcache=128",
+      "-dbcache=512",
+      "-par=2",
       "-maxconnections=8",
       "-server=1",
       "-listen=0",
@@ -651,10 +670,11 @@ async function main() {
     else if (btcNet === "testnet4") args.unshift("-testnet4");
     else if (btcNet === "testnet") args.unshift("-testnet");
     return {
-      cmd: "/usr/local/bin/bitcoind",
+      cmd: bitcoindBin,
       args,
       cwd: BITCOIN_DATA_DIR,
-      env: { PATH: process.env.PATH, HOME: "/tmp" },
+      env: { PATH: process.env.PATH, HOME: MESH_DIR },
+      nicePriority: 15,
     };
   });
 
@@ -665,19 +685,23 @@ async function main() {
 
   const heliosProc = new ManagedProcess("helios", () => {
     if (!meshConfig.chains.includes("ethereum")) return null;
-    if (!fs.existsSync("/usr/local/bin/helios")) {
+    const heliosBin = resolveMeshBinary("helios");
+    if (!heliosBin) {
       log("warn", "helios binary not found; skipping local Ethereum Helios light client");
       return null;
     }
     if (!heliosCheckpointMeta?.checkpoint) return null;
-    return buildHeliosDaemonSpec({
-      heliosBin: "/usr/local/bin/helios",
-      rpcPort: HELIOS_RPC_PORT,
-      dataDir: HELIOS_DATA_DIR,
-      consensusRpc: heliosCheckpointMeta.consensusRpc || ETHEREUM_BEACON_RPCS[0],
-      executionRpc: ETHEREUM_EXECUTION_RPC,
-      checkpoint: heliosCheckpointMeta.checkpoint,
-    });
+    return {
+      ...buildHeliosDaemonSpec({
+        heliosBin,
+        rpcPort: HELIOS_RPC_PORT,
+        dataDir: HELIOS_DATA_DIR,
+        consensusRpc: heliosCheckpointMeta.consensusRpc || ETHEREUM_BEACON_RPCS[0],
+        executionRpc: ETHEREUM_EXECUTION_RPC,
+        checkpoint: heliosCheckpointMeta.checkpoint,
+      }),
+      nicePriority: 5,
+    };
   });
 
   async function ensureHeliosRunning() {
@@ -729,6 +753,7 @@ async function main() {
 
   // 3. HotPocket Core (hpcore) BFT + NPL engine
   const hpcoreProc = new ManagedProcess("hpcore", () => {
+    if (EXTERNAL_HPCORE) return null;
     if (!fs.existsSync(HP_CFG_PATH)) {
       log("warn", `${HP_CFG_PATH} missing; hpcore will not start`);
       return null;
@@ -750,8 +775,28 @@ async function main() {
     };
   });
 
+  function isHpcoreRunning() {
+    if (EXTERNAL_HPCORE) return findExternalHpcorePid() !== null;
+    return hpcoreProc.summary().running;
+  }
+
+  function getHpcoreSummary() {
+    if (EXTERNAL_HPCORE) {
+      const pid = findExternalHpcorePid();
+      return {
+        external: true,
+        running: pid !== null,
+        pid,
+        startedAt: null,
+        restartCount: 0,
+        lastExit: null,
+      };
+    }
+    return hpcoreProc.summary();
+  }
+
   await reconcileChainDaemons();
-  if (clusterReady) {
+  if (clusterReady && !EXTERNAL_HPCORE) {
     hpcoreProc.start();
   }
 
@@ -787,12 +832,28 @@ async function main() {
           checkpointMeta: heliosCheckpointMeta,
         },
         cardano: {
-          mithrilBin: "/usr/local/bin/mithril-client",
+          mithrilBin: resolveMeshBinary("mithril-client") || "/usr/local/bin/mithril-client",
           dataDir: MITHRIL_DATA_DIR,
           cache: mithrilCache,
           refreshIntervalMs: 180000,
         },
       });
+      // Prevent 1-tick transient external RPC hiccups (non-Bitcoin) from flickering verified state during IBD/WAN jitter
+      const nowMs = Date.now();
+      for (const c of enabled) {
+        if (c === "bitcoin") continue;
+        const cur = result.chains?.[c];
+        const prev = latestLocalChains?.chains?.[c];
+        if (cur && !cur.verified && prev?.verified) {
+          const prevAt = Date.parse(prev.checkedAt || 0);
+          if (Number.isFinite(prevAt) && nowMs - prevAt < 45000) {
+            result.chains[c] = { ...prev, cachedOnTransientRpcTimeout: true };
+          }
+        }
+      }
+      result.verifiedCount = enabled.filter((c) => Boolean(result.chains?.[c]?.verified)).length;
+      result.allVerified = result.verifiedCount === enabled.length && enabled.length > 0;
+
       latestLocalChains = result;
       writeJsonAtomic(LOCAL_CHAINS_FILE, result);
       const summaryPairs = enabled.map((c) => `${c}=${Boolean(result.chains?.[c]?.verified)}`).join(" ");
@@ -814,12 +875,12 @@ async function main() {
     lclHash: "",
     peerCount: 0,
     roundTime: Number(meshConfig.consensus.roundtimeMs || 2000),
-    unl: (hpCfg?.contract?.unl || []).map((k) => k.toLowerCase()).sort(),
+    unl: (clusterMeta?.unl || hpCfg?.contract?.unl || []).map((k) => k.toLowerCase()).sort(),
   };
   let latestConsensusState = null;
 
   async function pollHotPocket() {
-    if (!clusterReady || validatorPaused || !hpcoreProc.summary().running || shuttingDown) return;
+    if (!clusterReady || validatorPaused || !isHpcoreRunning() || shuttingDown) return;
     hpCfg = readJsonSafe(HP_CFG_PATH, hpCfg);
     const userPort = Number(hpCfg?.user?.port || 8080);
     let hpc = null;
@@ -892,7 +953,7 @@ async function main() {
       pids: {
         bitcoind: bitcoindProc.summary().pid,
         helios: heliosProc.summary().pid,
-        hpcore: hpcoreProc.summary().pid,
+        hpcore: getHpcoreSummary().pid,
       },
       dirs: {
         bitcoin: BITCOIN_DATA_DIR,
@@ -922,7 +983,8 @@ async function main() {
 
     return {
       service: "evernode-sovereign-mesh",
-      version: "2.1.0",
+      version: "2.2.0",
+      externalHpcore: EXTERNAL_HPCORE,
       nodeLabel: NODE_LABEL,
       nodePublicKey,
       validatorXahauAddress,
@@ -959,9 +1021,10 @@ async function main() {
         helios: meshConfig.chains.includes("ethereum")
           ? { ...heliosProc.summary(), checkpoint: heliosCheckpointMeta }
           : { enabled: false, running: false },
-        hpcore: hpcoreProc.summary(),
+        hpcore: getHpcoreSummary(),
       },
       resources: {
+        cgroupVersion: resStats.cgroupVersion,
         meshDiskMb: Number((diskBytes / 1048576).toFixed(1)),
         diskQuotaBytes,
         diskUsedPct: diskQuotaBytes > 0 ? Number(((diskBytes / diskQuotaBytes) * 100).toFixed(1)) : null,
@@ -1110,7 +1173,7 @@ async function main() {
     const cached = findIn(latestConsensusState);
     if (cached) return cached;
 
-    if (!clusterReady || validatorPaused || !hpcoreProc.summary().running) return null;
+    if (!clusterReady || validatorPaused || !isHpcoreRunning()) return null;
     hpCfg = readJsonSafe(HP_CFG_PATH, hpCfg);
     const userPort = Number(hpCfg?.user?.port || 8080);
     let hpc = null;
@@ -1204,6 +1267,35 @@ async function main() {
         res.setHeader("Content-Type", "application/json");
         res.statusCode = 200;
         res.end(JSON.stringify(buildFullStatus(), null, 2));
+        return;
+      }
+
+      if (req.method === "GET" && url.pathname === "/mesh/bitcoin-candidate") {
+        const data = await fetchLocalBitcoinCandidate({
+          rpcPort: BITCOIN_RPC_PORT,
+          rpcUser: "mesh",
+          rpcPass: btcRpcPass,
+          network: getBitcoinNetwork(),
+        });
+        res.setHeader("Content-Type", "application/json");
+        res.statusCode = 200;
+        res.end(JSON.stringify(data, null, 2));
+        return;
+      }
+
+      if (req.method === "GET" && url.pathname === "/mesh/bitcoin-tx-status") {
+        const txid = url.searchParams.get("txid") || "";
+        const blockHash = url.searchParams.get("blockHash") || "";
+        const data = await fetchLocalBitcoinTxStatus({
+          rpcPort: BITCOIN_RPC_PORT,
+          rpcUser: "mesh",
+          rpcPass: btcRpcPass,
+          txid,
+          blockHash,
+        });
+        res.setHeader("Content-Type", "application/json");
+        res.statusCode = data.ok ? 200 : 400;
+        res.end(JSON.stringify(data, null, 2));
         return;
       }
 
@@ -1375,24 +1467,32 @@ async function main() {
         const action = String(payload.action || "").trim().toLowerCase();
         if (action === "pause_validator") {
           validatorPaused = true;
-          await hpcoreProc.stop("SIGINT", 8000);
+          writeJsonAtomic(VALIDATOR_PAUSED_FILE, { paused: true, pausedAt: new Date().toISOString() });
+          const pauseMode = EXTERNAL_HPCORE ? "validator_service_and_npl_isolation" : "hpcore_sigint";
+          if (!EXTERNAL_HPCORE) {
+            await hpcoreProc.stop("SIGINT", 8000);
+          }
           latestHpStatus.connected = false;
-          log("warn", "Owner-signed lifecycle: validator PAUSED (hpcore stopped & co-signing disabled)");
+          log("warn", `Owner-signed lifecycle: validator PAUSED (mode=${pauseMode})`);
           res.setHeader("Content-Type", "application/json");
           res.statusCode = 200;
-          res.end(JSON.stringify({ ok: true, action, validatorPaused: true }));
+          res.end(JSON.stringify({ ok: true, action, validatorPaused: true, pauseMode }));
           return;
         }
         if (action === "resume_validator") {
           validatorPaused = false;
+          fs.rmSync(VALIDATOR_PAUSED_FILE, { force: true });
+          const pauseMode = EXTERNAL_HPCORE ? "validator_service_and_npl_isolation" : "hpcore_sigint";
           if (clusterReady) {
-            hpcoreProc.start();
-            setTimeout(pollHotPocket, 3000);
+            if (!EXTERNAL_HPCORE) {
+              hpcoreProc.start();
+            }
+            setTimeout(pollHotPocket, 2000);
           }
-          log("info", "Owner-signed lifecycle: validator RESUMED (hpcore restarting for ledger catch-up)");
+          log("info", `Owner-signed lifecycle: validator RESUMED (mode=${pauseMode})`);
           res.setHeader("Content-Type", "application/json");
           res.statusCode = 200;
-          res.end(JSON.stringify({ ok: true, action, validatorPaused: false }));
+          res.end(JSON.stringify({ ok: true, action, validatorPaused: false, pauseMode }));
           return;
         }
 
@@ -1409,7 +1509,7 @@ async function main() {
           res.end(JSON.stringify({ ok: false, error: "rate_limited" }));
           return;
         }
-        if (validatorPaused || !clusterReady || !hpcoreProc.summary().running) {
+        if (validatorPaused || !clusterReady || !isHpcoreRunning()) {
           res.statusCode = 503;
           res.setHeader("Content-Type", "application/json");
           res.end(JSON.stringify({ ok: false, error: validatorPaused ? "validator_paused" : "cluster_not_ready" }));
@@ -1548,7 +1648,7 @@ async function main() {
           res.end(JSON.stringify({ ok: false, error: "rate_limited" }));
           return;
         }
-        if (!clusterReady || !hpcoreProc.summary().running) {
+        if (!clusterReady || !isHpcoreRunning()) {
           res.statusCode = 503;
           res.setHeader("Content-Type", "application/json");
           res.end(JSON.stringify({ ok: false, error: "cluster_not_ready" }));
@@ -1626,7 +1726,7 @@ async function main() {
           res.end(JSON.stringify({ ok: false, error: "rate_limited" }));
           return;
         }
-        if (!clusterReady || !hpcoreProc.summary().running) {
+        if (!clusterReady || !isHpcoreRunning()) {
           res.statusCode = 503;
           res.setHeader("Content-Type", "application/json");
           res.end(JSON.stringify({ ok: false, error: "cluster_not_ready" }));

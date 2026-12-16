@@ -24,6 +24,7 @@ const {
   signWithHpKey,
   verifyWithHpPubkey,
 } = require("./crypto.cjs");
+const { ensureBundleDaemon } = require("./ensure-bundle-daemon.cjs");
 const sdkCore = require("../sdk/core.cjs");
 const specs = require("../adapters/specs.cjs");
 
@@ -46,6 +47,7 @@ const LOCAL_CHAINS_FILE = path.join(MESH_LOCAL_DIR, "local-chains.json");
 const PEER_ATTESTATIONS_FILE = path.join(MESH_LOCAL_DIR, "peer-attestations.json");
 const ACTIVE_MESH_CONFIG_FILE = path.join(MESH_LOCAL_DIR, "mesh.json");
 const CUSTOM_APP_FILE = path.join(MESH_LOCAL_DIR, "custom-app.cjs");
+const PEERS_SYNCED_FILE = path.join(MESH_LOCAL_DIR, "peers-synced.json");
 const HP_CFG_PATH = process.env.HP_CFG_PATH || "/contract/cfg/hp.cfg";
 
 const LEGACY_5_CHAINS = ["bitcoin", "cardano", "stellar", "midnight", "xahau"];
@@ -629,6 +631,7 @@ function readNodePrivKey(ctx) {
 }
 
 async function runNplExchange(ctx, unlPubkeys, enabledChains) {
+  if (fs.existsSync(path.join(MESH_LOCAL_DIR, "validator-paused.json"))) return;
   const localChains = readJsonSafe(LOCAL_CHAINS_FILE, null);
   const nodePrivKey = readNodePrivKey(ctx);
   if (!localChains || !nodePrivKey || !ctx.publicKey) return;
@@ -723,25 +726,144 @@ async function runNplExchange(ctx, unlPubkeys, enabledChains) {
   }
 }
 
+function resolveOwnerPubkey() {
+  if (process.env.OWNER_PUBKEY) {
+    return String(process.env.OWNER_PUBKEY).trim().toLowerCase();
+  }
+  const bundleSpec = readJsonSafe(path.resolve(process.cwd(), ".sovereign-mesh-bundle", "cluster-nodes.json"), null);
+  if (bundleSpec?.ownerPubkey) {
+    return String(bundleSpec.ownerPubkey).trim().toLowerCase();
+  }
+  const nodeEnv = readJsonSafe("/contract/sovereign-mesh/node-env.json", null);
+  if (nodeEnv?.ownerPubkey) {
+    return String(nodeEnv.ownerPubkey).trim().toLowerCase();
+  }
+  const hpCfg = readJsonSafe(HP_CFG_PATH, null);
+  const envOwner = hpCfg?.contract?.environment?.OWNER_PUBKEY;
+  if (envOwner) return String(envOwner).trim().toLowerCase();
+  const binArgs = String(hpCfg?.contract?.bin_args || "").trim();
+  if (/^ed[0-9a-f]{64}$/i.test(binArgs)) return binArgs.toLowerCase();
+  return "";
+}
+
+function writeCanonicalPatchCfg({ unl, roundtime, threshold, patchPath = path.resolve(process.cwd(), "../patch.cfg") }) {
+  const existing = readJsonSafe(patchPath, {}) || {};
+  const sortedUnl = Array.from(
+    new Set(unl.map((k) => String(k || "").trim().toLowerCase()).filter((k) => /^ed[0-9a-f]{64}$/.test(k)))
+  ).sort();
+  if (sortedUnl.length === 0) {
+    throw new Error("empty_valid_unl");
+  }
+  const nextPatch = {
+    bin_path: existing.bin_path || "/usr/bin/node",
+    bin_args: existing.bin_args || "contract/index.js",
+    ...(existing.environment && typeof existing.environment === "object" ? { environment: existing.environment } : {}),
+    version: existing.version || "2.2.0",
+    max_input_ledger_offset: Number(existing.max_input_ledger_offset || 10),
+    unl: sortedUnl,
+    consensus: {
+      mode: existing.consensus?.mode || "public",
+      roundtime: Number(roundtime || existing.consensus?.roundtime || 2000),
+      stage_slice: Number(existing.consensus?.stage_slice || 25),
+      threshold: Number(threshold),
+    },
+    npl: {
+      mode: existing.npl?.mode || "public",
+    },
+    ...(existing.round_limits && typeof existing.round_limits === "object"
+      ? { round_limits: existing.round_limits }
+      : {}),
+  };
+  fs.writeFileSync(patchPath, JSON.stringify(nextPatch, null, 2), { mode: 0o664 });
+  return nextPatch;
+}
+
+async function ensureFullMeshPeers(ctx, { force = false } = {}) {
+  const bundleSpecPath = path.resolve(process.cwd(), ".sovereign-mesh-bundle", "cluster-nodes.json");
+  const clusterSpec = readJsonSafe(bundleSpecPath, null);
+  if (!clusterSpec || typeof clusterSpec !== "object") {
+    return { skipped: true, reason: "no_cluster_bundle_manifest" };
+  }
+  const myPk = String(ctx?.publicKey || "").trim().toLowerCase();
+  const rawPeers = clusterSpec?.nodesByPubkey?.[myPk]?.knownPeers;
+  const knownPeers = Array.isArray(rawPeers)
+    ? Array.from(new Set(rawPeers.map((p) => String(p || "").trim()).filter(Boolean))).sort()
+    : [];
+  if (knownPeers.length === 0) {
+    return { skipped: true, reason: "no_known_peers_for_node", nodePublicKey: myPk };
+  }
+  if (typeof ctx?.updatePeers !== "function") {
+    return { skipped: true, reason: "update_peers_unavailable", knownPeers };
+  }
+  if (!force) {
+    const prev = readJsonSafe(PEERS_SYNCED_FILE, null);
+    const prevPeers = Array.isArray(prev?.knownPeers) ? prev.knownPeers.slice().sort() : [];
+    if (
+      prev?.nodePublicKey === myPk &&
+      prevPeers.length === knownPeers.length &&
+      prevPeers.every((p, i) => p === knownPeers[i])
+    ) {
+      return { updated: false, alreadySynced: true, knownPeers };
+    }
+  }
+  await ctx.updatePeers(knownPeers, []);
+  try {
+    writeJsonAtomic(PEERS_SYNCED_FILE, {
+      updatedAt: new Date().toISOString(),
+      nodePublicKey: myPk,
+      knownPeers,
+    });
+  } catch {
+    // non-fatal outside container
+  }
+  return { updated: true, knownPeers };
+}
+
 const sovereignMeshContract = async (ctx) => {
+  // Self-heal Native Bundle Mode daemon on follower nodes after HotPocket hpfs state sync
+  // (strictly writes outside contract_fs so HotPocket stateHash stays 100% deterministic)
+  try {
+    ensureBundleDaemon();
+  } catch {
+    // non-fatal outside Native Bundle Mode
+  }
+  try {
+    await ensureFullMeshPeers(ctx);
+  } catch {
+    // non-fatal outside Native Bundle Mode or when peer_discovery is enabled
+  }
+
   const meshConfig = loadActiveMeshConfig();
   const { app: meshApp, appSha256 } = loadActiveMeshApp(meshConfig);
   const enabledChains = meshConfig.chains;
   const thresholdPct = Number(meshConfig.consensus?.threshold ?? 66);
 
   const stateFile = path.join(process.cwd(), "mesh-consensus.json");
-  let unlList =
-    !ctx.readonly && ctx.unl && typeof ctx.unl.list === "function"
-      ? ctx.unl.list().map((n) => String(n.publicKey || "").trim().toLowerCase()).filter(Boolean).sort()
-      : [];
+  let unlList = [];
+  try {
+    if (ctx.unl && typeof ctx.unl.list === "function") {
+      unlList = ctx.unl
+        .list()
+        .map((n) => String(n?.publicKey || n || "").trim().toLowerCase())
+        .filter(Boolean)
+        .sort();
+    }
+  } catch {
+    unlList = [];
+  }
 
   let state = readJsonSafe(stateFile, null);
   if (unlList.length === 0) {
     if (Array.isArray(state?.unl) && state.unl.length > 0) {
       unlList = state.unl.slice().sort();
     } else {
+      const patchCfg = readJsonSafe(path.resolve(process.cwd(), "../patch.cfg"), {});
       const hpCfg = readJsonSafe(HP_CFG_PATH, {});
-      unlList = (hpCfg?.contract?.unl || [ctx.publicKey || ""])
+      unlList = (
+        (Array.isArray(patchCfg?.unl) && patchCfg.unl.length > 0 ? patchCfg.unl : null) ||
+        hpCfg?.contract?.unl ||
+        [ctx.publicKey || ""]
+      )
         .map((k) => String(k).trim().toLowerCase())
         .filter(Boolean)
         .sort();
@@ -769,6 +891,25 @@ const sovereignMeshContract = async (ctx) => {
     }
   }
   let stateDirty = false;
+
+  // Phase C deterministic threshold lock-in across all UNL validators at the exact scheduled ledger height
+  if (
+    !ctx.readonly &&
+    state.pendingThresholdFinalize &&
+    Number(ctx.lclSeqNo || 0) >= Number(state.pendingThresholdFinalize.activateAtLcl || 0)
+  ) {
+    const fin = state.pendingThresholdFinalize;
+    writeCanonicalPatchCfg({
+      unl: fin.unl,
+      roundtime: fin.roundtime,
+      threshold: fin.finalThreshold,
+    });
+    state.unl = fin.unl.slice().sort();
+    state.thresholdPct = Number(fin.finalThreshold);
+    state.activePatchThreshold = Number(fin.finalThreshold);
+    delete state.pendingThresholdFinalize;
+    stateDirty = true;
+  }
 
   // 2. Process deterministic user inputs (read-only OR consensus)
   for (const user of ctx.users.list()) {
@@ -808,6 +949,23 @@ const sovereignMeshContract = async (ctx) => {
             appSha256,
           },
           consensusState: state,
+        });
+        continue;
+      }
+
+      if (cmd === "sync_peers") {
+        let peerSync;
+        try {
+          peerSync = await ensureFullMeshPeers(ctx, { force: true });
+        } catch (err) {
+          peerSync = { updated: false, error: err?.message || String(err) };
+        }
+        await user.send({
+          ok: !peerSync.error,
+          cmd: "sync_peers",
+          readonly: Boolean(ctx.readonly),
+          nodePublicKey: String(ctx.publicKey || "").toLowerCase(),
+          ...peerSync,
         });
         continue;
       }
@@ -925,10 +1083,67 @@ const sovereignMeshContract = async (ctx) => {
         continue;
       }
 
+      if (cmd === "activate_cluster_unl") {
+        const ownerPubkey = resolveOwnerPubkey();
+        const payload = req.payload;
+        const signature = String(req.signature || "");
+        if (!ownerPubkey || !payload || typeof payload !== "object") {
+          await user.send({ ok: false, cmd: "activate_cluster_unl", error: "missing_owner_or_payload" });
+          continue;
+        }
+        if (!verifyWithHpPubkey(canonicalJson(payload), signature, ownerPubkey)) {
+          await user.send({ ok: false, cmd: "activate_cluster_unl", error: "invalid_owner_signature" });
+          continue;
+        }
+        const rawUnl = Array.isArray(payload.unl) ? payload.unl : [];
+        const sortedUnl = Array.from(
+          new Set(rawUnl.map((k) => String(k || "").trim().toLowerCase()).filter((k) => /^ed[0-9a-f]{64}$/.test(k)))
+        ).sort();
+        if (sortedUnl.length === 0) {
+          await user.send({ ok: false, cmd: "activate_cluster_unl", error: "invalid_unl" });
+          continue;
+        }
+        const finalThreshold = Math.max(1, Math.min(100, Number(payload.finalThreshold || thresholdPct || 80)));
+        const tempThreshold =
+          sortedUnl.length > 1
+            ? Math.max(1, Math.min(finalThreshold, Number(payload.tempThreshold || 20)))
+            : finalThreshold;
+        const roundtime = Number(payload.roundtime || meshConfig.consensus?.roundtimeMs || 2000);
+        const finalizeAfterLedgers = Math.max(2, Number(payload.finalizeAfterLedgers || 6));
+
+        writeCanonicalPatchCfg({
+          unl: sortedUnl,
+          roundtime,
+          threshold: tempThreshold,
+        });
+        state.unl = sortedUnl;
+        state.activePatchThreshold = tempThreshold;
+        if (tempThreshold !== finalThreshold) {
+          state.pendingThresholdFinalize = {
+            unl: sortedUnl,
+            finalThreshold,
+            roundtime,
+            activateAtLcl: Number(ctx.lclSeqNo || 0) + finalizeAfterLedgers,
+          };
+        } else {
+          delete state.pendingThresholdFinalize;
+        }
+        stateDirty = true;
+        await user.send({
+          ok: true,
+          cmd: "activate_cluster_unl",
+          unlSize: sortedUnl.length,
+          tempThreshold,
+          finalThreshold,
+          finalizeAtLcl: state.pendingThresholdFinalize?.activateAtLcl || Number(ctx.lclSeqNo || 0),
+        });
+        continue;
+      }
+
       await user.send({
         ok: false,
         error: "unknown_command",
-        supported: ["status", "sync_quorum", "coordinate_intent", "app_call"],
+        supported: ["status", "sync_peers", "sync_quorum", "coordinate_intent", "app_call", "activate_cluster_unl"],
       });
     }
   }
@@ -956,4 +1171,5 @@ module.exports = {
   quorumNeeded,
   loadActiveMeshConfig,
   loadActiveMeshApp,
+  ensureFullMeshPeers,
 };

@@ -8,3 +8,6 @@ contract/node_modules/
 container/node_modules/
 *.log
 *.log.1
+proof-5host-mainnet.json
+proof-*.json
+PROOF_REPORT*.json

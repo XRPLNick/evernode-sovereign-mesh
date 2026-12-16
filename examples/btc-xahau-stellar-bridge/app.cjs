@@ -24,11 +24,12 @@ const { defineMeshApp, settlement } = sdkCore;
 
 module.exports = defineMeshApp({
   name: "btc-signet-xahau-stellar-dual-settlement",
-  version: "2.1.0",
+  version: "2.2.0",
   description:
-    "Single Bitcoin Signet OP_RETURN trigger -> deterministic 4-of-5 native multi-signature settlements across both Xahau Testnet and Stellar Testnet with double-layer replay protection.",
+    "Single Bitcoin Signet trigger (78-byte SMESH1 OP_RETURN OR pre-committed BFT Settlement Intent) -> deterministic 4-of-5 native multi-signature settlements across both Xahau Testnet and Stellar Testnet with double-layer replay protection.",
   initialState: {
     vaults: null,
+    registeredIntents: {},
     settledBitcoinTxs: {},
     usedTriggerNonces: {},
     totalDualReleases: 0,
@@ -82,6 +83,77 @@ module.exports = defineMeshApp({
       };
     },
 
+    register_bitcoin_settlement_intent(ctx) {
+      const vaults = ctx.state.vaults;
+      if (!vaults) {
+        return { ok: false, error: "vaults_not_configured" };
+      }
+
+      const txid = String(ctx.params.bitcoinTxid || "").trim().toLowerCase();
+      if (!/^[0-9a-f]{64}$/.test(txid)) {
+        return { ok: false, error: "invalid_bitcoin_txid" };
+      }
+      if (ctx.state.settledBitcoinTxs && ctx.state.settledBitcoinTxs[txid]) {
+        return { ok: false, error: "replay_detected_bitcoin_tx_already_settled" };
+      }
+      if (ctx.state.registeredIntents && ctx.state.registeredIntents[txid]) {
+        return { ok: false, error: "intent_already_registered_for_bitcoin_tx" };
+      }
+
+      const triggerNonce = Number(ctx.params.triggerNonce || 0);
+      if (!Number.isInteger(triggerNonce) || triggerNonce <= 0) {
+        return { ok: false, error: "invalid_trigger_nonce" };
+      }
+      const nonceKey = String(triggerNonce);
+      if (ctx.state.usedTriggerNonces && ctx.state.usedTriggerNonces[nonceKey]) {
+        return { ok: false, error: "replay_detected_nonce_already_used" };
+      }
+
+      const xahauDestination = String(ctx.params.xahauDestination || "").trim();
+      const stellarDestination = String(ctx.params.stellarDestination || "").trim();
+      const xahauAmountDrops = String(ctx.params.xahauAmountDrops || "0").trim();
+      const stellarAmountStroops = String(ctx.params.stellarAmountStroops || "0").trim();
+
+      try {
+        settlement.decodeXahauClassicAddress(xahauDestination);
+        settlement.decodeStellarStrKey(stellarDestination, 6 << 3);
+      } catch (err) {
+        return { ok: false, error: "invalid_destination_address_encoding", details: err.message };
+      }
+      if (!/^\d+$/.test(xahauAmountDrops) || BigInt(xahauAmountDrops) <= 0n) {
+        return { ok: false, error: "non_positive_xahau_amount" };
+      }
+      if (!/^\d+$/.test(stellarAmountStroops) || BigInt(stellarAmountStroops) <= 0n) {
+        return { ok: false, error: "non_positive_stellar_amount" };
+      }
+
+      const intent = {
+        bitcoinTxid: txid,
+        triggerNonce,
+        xahauDestination,
+        stellarDestination,
+        xahauAmountDrops,
+        stellarAmountStroops,
+        registeredAtLclSeq: ctx.lclSeqNo,
+        registeredAtTimestamp: ctx.timestamp,
+      };
+      return {
+        state: {
+          ...ctx.state,
+          registeredIntents: {
+            ...(ctx.state.registeredIntents || {}),
+            [txid]: intent,
+          },
+          usedTriggerNonces: {
+            ...(ctx.state.usedTriggerNonces || {}),
+            [nonceKey]: txid,
+          },
+        },
+        result: { intent },
+        emitCertificate: true,
+      };
+    },
+
     execute_bitcoin_dual_settlement(ctx) {
       const vaults = ctx.state.vaults;
       if (!vaults) {
@@ -107,23 +179,46 @@ module.exports = defineMeshApp({
         };
       }
 
-      // Decode the 78-byte SMESH1 OP_RETURN committed directly on Bitcoin Signet L1
-      const decoded = settlement.decodeSmesh1OpReturn(src.opReturnHex);
+      // Mode A: 78-byte SMESH1 OP_RETURN committed directly on Bitcoin Signet L1
+      // Mode B: Pre-committed 4-of-5 BFT Settlement Intent (memo-less / zero-faucet Bitcoin trigger)
+      let triggerMode = "op_return_smesh1";
+      let decoded = settlement.decodeSmesh1OpReturn(src.opReturnHex);
+      if (!decoded) {
+        const reg = ctx.state.registeredIntents?.[txid];
+        if (reg) {
+          triggerMode = "bft_registered_intent";
+          decoded = {
+            triggerNonce: reg.triggerNonce,
+            xahauDestination: reg.xahauDestination,
+            stellarDestination: reg.stellarDestination,
+            xahauAmountDrops: reg.xahauAmountDrops,
+            stellarAmountStroops: reg.stellarAmountStroops,
+          };
+        }
+      }
       if (!decoded) {
         return {
           ok: false,
-          error: "invalid_or_missing_smesh1_op_return",
+          error: "invalid_or_missing_smesh1_op_return_or_registered_intent",
           details: { opReturnHex: src.opReturnHex || null },
         };
       }
 
       const nonceKey = String(decoded.triggerNonce);
-      // Layer 1B Replay Protection: Trigger nonce can NEVER be reused even across distinct Bitcoin TXs
-      if (ctx.state.usedTriggerNonces && ctx.state.usedTriggerNonces[nonceKey]) {
+      // Layer 1B Replay Protection: Trigger nonce can NEVER be reused across distinct Bitcoin TXs
+      const existingNonceTx = ctx.state.usedTriggerNonces?.[nonceKey];
+      if (triggerMode === "op_return_smesh1" && existingNonceTx) {
         return {
           ok: false,
           error: "replay_detected_nonce_already_used",
-          details: { triggerNonce: decoded.triggerNonce, existingTxid: ctx.state.usedTriggerNonces[nonceKey] },
+          details: { triggerNonce: decoded.triggerNonce, existingTxid: existingNonceTx },
+        };
+      }
+      if (triggerMode === "bft_registered_intent" && existingNonceTx && existingNonceTx !== txid) {
+        return {
+          ok: false,
+          error: "replay_detected_nonce_already_used",
+          details: { triggerNonce: decoded.triggerNonce, existingTxid: existingNonceTx },
         };
       }
 
@@ -161,6 +256,7 @@ module.exports = defineMeshApp({
       const releaseId = Number(ctx.state.totalDualReleases || 0) + 1;
       const settlementRecord = {
         releaseId,
+        triggerMode,
         lclSeqNo: ctx.lclSeqNo,
         committedAtTimestamp: ctx.timestamp,
         signerCount: ctx.signers.length,
@@ -186,6 +282,9 @@ module.exports = defineMeshApp({
         },
       };
 
+      const remainingIntents = { ...(ctx.state.registeredIntents || {}) };
+      delete remainingIntents[txid];
+
       const nextState = {
         ...ctx.state,
         vaults: {
@@ -193,10 +292,12 @@ module.exports = defineMeshApp({
           xahauNextSequence: xahauSeq + 1,
           stellarNextSequence: (stellarSeq + 1n).toString(),
         },
+        registeredIntents: remainingIntents,
         settledBitcoinTxs: {
           ...(ctx.state.settledBitcoinTxs || {}),
           [txid]: {
             releaseId,
+            triggerMode,
             lclSeqNo: ctx.lclSeqNo,
             xahauSequence: xahauSeq,
             stellarSequence: stellarSeq.toString(),

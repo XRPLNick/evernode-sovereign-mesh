@@ -12,7 +12,7 @@
   "validators": 5,
   "consensus": {
     "threshold": 80,
-    "roundtimeMs": 2000
+    "roundtimeMs": 4000
   },
   "chainOptions": {
     "bitcoin": {
@@ -26,7 +26,7 @@
     "minRamMb": 3000,
     "minDiskMb": 15000,
     "minReputation": 200,
-    "maxFeeEvr": 0.02,
+    "maxFeeEvr": 0.0008,
     "distinctIpPreferred": true,
     "distinctIpRequired": true,
     "distinctSubnet16Required": true,

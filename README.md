@@ -1,4 +1,7 @@
-# Evernode Sovereign Mesh v2.0
+# Evernode Sovereign Mesh v2.2
+
+> **Live 5-Host Evernode Mainnet Dual-Chain Proof Verified:** [`PROOF_5HOST_MAINNET.md`](./PROOF_5HOST_MAINNET.md) · [`BENCHMARKS_5HOST_MAINNET.md`](./BENCHMARKS_5HOST_MAINNET.md)  
+> One live Bitcoin Signet P2P transaction (block `#335,408`, verified locally across `100%`-synced `-assumevalid=0` `bitcoind` nodes) atomically triggered **native `4-of-5` MultiSig settlements on BOTH Xahau Testnet (`tesSUCCESS`) and Stellar Testnet (`successful: true`)** across 5 BGP-ASN-diverse Evernode Mainnet hosts while surviving a real 1-host outage (`4/5 = 80%`) and enforcing `80%` safety halt (`3/5 = 60% < 80%`) + double-layer replay protection.
 
 **Independently operated, programmable multichain BFT networks on demand — powered by Evernode + HotPocket.**
 
@@ -15,7 +18,9 @@ Choose your blockchains, validator count, BFT consensus threshold, host security
 - **Honest Trust Boundaries & Reproducible Benchmarks:** Every trust assumption, threat model, competitor trade-off, and live cluster benchmark is documented and reproducible:
   - [TRUST_AND_SECURITY.md](./TRUST_AND_SECURITY.md) — Exact per-chain cryptography, weak-subjectivity checkpoints, host root-access threat model (`public` vs `pinned`), and BFT determinism guarantees.
   - [COMPETITIVE_ANALYSIS.md](./COMPETITIVE_ANALYSIS.md) — Zero-spin engineering comparison against **Tangle Blueprints**, **Chainlink CRE**, **ICP Chain Fusion**, **EigenLayer AVS**, **THORChain**, **Akash**, and **Flux**.
-  - [BENCHMARKS.md](./BENCHMARKS.md) — Empirical live 3-node container measurements (verification latency, RAM/disk footprint, HotPocket BFT finality p50/p95, and crypto ops/sec).
+  - [PROOF_5HOST_MAINNET.md](./PROOF_5HOST_MAINNET.md) — **Live 5-Host Evernode Mainnet Proof Report** (5 BGP ASNs, `100%` `-assumevalid=0` Bitcoin Signet sync, public Xahau + Stellar `4-of-5` TX hashes, real host failure, `80%` safety halt + recovery, replay drills, and full engineering disclosures).
+  - [BENCHMARKS_5HOST_MAINNET.md](./BENCHMARKS_5HOST_MAINNET.md) — **Live Evernode Mainnet WAN Benchmarks** (full cgroup total/peak/anon/cache/RSS memory, CPU, disk, `<= 20 MB` log rotation, and `4/5` WAN BFT finality p50/p95).
+  - [BENCHMARKS.md](./BENCHMARKS.md) — Empirical local 3-node container measurements (verification latency, RAM/disk footprint, HotPocket BFT finality p50/p95, and crypto ops/sec).
 
 ---
 
@@ -98,18 +103,30 @@ node cli/sovereign-mesh.mjs deploy \
 - [`examples/flagship-5chain/mesh.json`](./examples/flagship-5chain/mesh.json) — Preserved v1.0 5-chain flagship manifest.
 - [`examples/eth-midnight-guard/`](./examples/eth-midnight-guard/) — Lightweight 3-chain starter (`ethereum`, `midnight`, `xahau`) showing selective daemon startup (omits `bitcoind` and `mithril-client` automatically) and custom Helios + Midnight circuit-breaker logic in ~60 lines of JS.
 
-### Reproduce the 5-Node `80%` Dual-Chain Proof End-to-End
+### Reproduce the 5-Node `80%` Dual-Chain Proof End-to-End (Zero Docker Hub, Zero Signet Faucet)
 ```bash
-# 1. Pre-flight BGP ASN diversity & XAH/EVR cost check across 5 Evernode hosts (Docker Hub unlocks v1.0.0+ hosts):
-node cli/sovereign-mesh.mjs deploy \
+# 1. Pre-flight BGP ASN diversity & XAH/EVR cost check across 5 Evernode Mainnet hosts (--bundle needs no Docker Hub login):
+cd cli && npm install && cd ..
+node cli/deploy-mesh-evernode.mjs \
   --config examples/btc-xahau-stellar-bridge/mesh.json \
-  --image docker.io/<dockerhub-user>/evernode-sovereign-mesh:latest \
-  --moments 6 --dry-run --wallet-file /path/to/.evernode-mainnet-tenant.json
+  --bundle --moments 8 --dry-run \
+  --distinct-ip-required --distinct-subnet16-required \
+  --distinct-root-domain-required --distinct-asn-required \
+  --wallet-file /path/to/.evernode-mainnet-tenant.json
 
-# 2. Initialize local Bitcoin Signet trigger wallet (tb1q...) & fund with >= 2,000 Signet sats:
-node cli/sovereign-mesh.mjs btc-trigger --init-wallet
+# 2. Deploy the 5-host 80% K_5 cluster onto Evernode Mainnet (remove --dry-run):
+node cli/deploy-mesh-evernode.mjs \
+  --config examples/btc-xahau-stellar-bridge/mesh.json \
+  --bundle --moments 8 \
+  --distinct-ip-required --distinct-subnet16-required \
+  --distinct-root-domain-required --distinct-asn-required \
+  --wallet-file /path/to/.evernode-mainnet-tenant.json \
+  --output .evernode-mesh-cluster.json
 
-# 3. After deploying the 5-host cluster (remove --dry-run), run the autonomous proof harness
-#    (100% BTC sync -> 4-of-5 Xahau+Stellar vaults -> Signet OP_RETURN -> 1-host failure drill -> dual L1 broadcast -> replay & recovery drills):
-node cli/sovereign-mesh.mjs prove --cluster .evernode-mesh-cluster.json --out PROOF_REPORT.json
+# 3. Run the autonomous proof harness (--intent-mode needs no Signet faucet; omit for funded SMESH1 OP_RETURN mode):
+node scripts/reproduce-5node-e2e.mjs \
+  --cluster .evernode-mesh-cluster.json \
+  --intent-mode \
+  --bench-out BENCHMARKS_5HOST_MAINNET.md \
+  --out proof-5host-mainnet.json
 ```

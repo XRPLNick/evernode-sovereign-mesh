@@ -1,0 +1,74 @@
+name: Build Portable Linux amd64 Verifier Binaries
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v2.2.0)"
+        default: "v2.2.0"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-binaries:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build OCI runtime image to extract SHA-256 verified upstream binaries
+        run: |
+          docker build -t sovereign-mesh-bins-builder:local .
+
+      - name: Package portable Linux amd64 binary tarball (Ubuntu 20.04+ compatible)
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          STAGE="/tmp/smesh-bins-${TAG}"
+          rm -rf "$STAGE" && mkdir -p "$STAGE/helios-libs"
+          docker run --rm --entrypoint /bin/bash -v "$STAGE:/out" sovereign-mesh-bins-builder:local -c '
+            cp -L /usr/local/bin/bitcoind /out/bitcoind
+            cp -L /usr/local/bin/bitcoin-cli /out/bitcoin-cli
+            cp -L /usr/local/bin/mithril-client /out/mithril-client
+            cp -L /usr/local/bin/helios /out/helios.elf
+            for lib in $(ldd /usr/local/bin/helios | awk "{if (\$3 ~ /^\//) print \$3; else if (\$1 ~ /^\//) print \$1}"); do
+              cp -L "$lib" /out/helios-libs/
+            done
+            cat > /out/helios << "EOF"
+          #!/bin/sh
+          DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+          exec "$DIR/helios-libs/ld-linux-x86-64.so.2" --library-path "$DIR/helios-libs" "$DIR/helios.elf" "$@"
+          EOF
+            chmod 0755 /out/bitcoind /out/bitcoin-cli /out/mithril-client /out/helios.elf /out/helios
+          '
+          ARCHIVE="sovereign-mesh-linux-amd64-bins-${TAG}.tar.gz"
+          tar -czf "${ARCHIVE}" -C "$STAGE" .
+          sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
+          cat "${ARCHIVE}.sha256"
+
+      - name: Verify binaries run as UID 10000 inside official Evernode Ubuntu 20.04 base image
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/verify-bins
+          tar -xzf "sovereign-mesh-linux-amd64-bins-${TAG}.tar.gz" -C /tmp/verify-bins
+          docker run --rm --user 10000:0 -e HOME=/tmp --entrypoint /bin/bash -v /tmp/verify-bins:/bins:ro evernode/sashimono:hp.latest-ubt.20.04-njs.20 -c '
+            /bins/bitcoind --version | head -n 1
+            /bins/bitcoin-cli --version | head -n 1
+            /bins/helios --version
+            /bins/mithril-client --version
+          '
+
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          ARCHIVE="sovereign-mesh-linux-amd64-bins-${TAG}.tar.gz"
+          gh release upload "${TAG}" "${ARCHIVE}" "${ARCHIVE}.sha256" --clobber || \
+          gh release create "${TAG}" "${ARCHIVE}" "${ARCHIVE}.sha256" \
+            --title "Sovereign Mesh ${TAG} — Portable Linux amd64 Verifier Binaries" \
+            --notes "Reproducibly packaged SHA-256 verified verifier binaries for Zero-Docker-Hub Native Bundle Mode."

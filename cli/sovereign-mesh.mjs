@@ -105,7 +105,7 @@ Commands:
                     Options: --config <mesh.json> --no-build --base-port <18180> --image <tag>
 
   deploy            Deploy across Evernode Mainnet in public discovery OR pinned consortium mode
-                    Options: --config <mesh.json> --mode <public|pinned> --hosts <rH1,rH2,rH3>
+                    Options: --config <mesh.json> --bundle --mode <public|pinned> --hosts <rH1,rH2,rH3>
                              --wallet-file <path> --moments <6> --dry-run --output <path>
 
   status            Query live LCL convergence, chain verifiers, and RAM/disk across all nodes

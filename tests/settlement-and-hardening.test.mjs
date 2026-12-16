@@ -420,3 +420,531 @@ test("5-node 80% (4-of-5) btc-xahau-stellar-bridge app enforces sourceTx quorum,
   // Also verify sovereignMeshContract executes cleanly
   assert.equal(typeof sovereignMeshContract, "function");
 });
+
+test("Pure-Node ZIP builder round-trips via /usr/bin/unzip preserving executable permissions", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const { buildZipBuffer } = require("../sdk/zip-builder.cjs");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "smesh-zip-"));
+  try {
+    const zipBuf = buildZipBuffer([
+      { name: "install.sh", data: Buffer.from("#!/bin/bash\necho ok\n", "utf8"), mode: 0o755 },
+      { name: "nested/config.json", data: Buffer.from(JSON.stringify({ ok: true }), "utf8"), mode: 0o644 },
+    ]);
+    const zipFile = path.join(tmpDir, "bundle.zip");
+    const outDir = path.join(tmpDir, "out");
+    fs.mkdirSync(outDir);
+    fs.writeFileSync(zipFile, zipBuf);
+    execFileSync("unzip", ["-o", zipFile, "-d", outDir], { stdio: "pipe" });
+    const shPath = path.join(outDir, "install.sh");
+    const cfgPath = path.join(outDir, "nested/config.json");
+    assert.equal(fs.readFileSync(shPath, "utf8"), "#!/bin/bash\necho ok\n");
+    assert.equal(JSON.parse(fs.readFileSync(cfgPath, "utf8")).ok, true);
+    assert.ok((fs.statSync(shPath).mode & 0o111) !== 0, "install.sh must remain executable after unzip");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Zero-faucet BFT Settlement Intent (register_bitcoin_settlement_intent -> execute_bitcoin_dual_settlement) settles without OP_RETURN and blocks replays", () => {
+  const bridgeApp = require("../examples/btc-xahau-stellar-bridge/app.cjs");
+  const validators = Array.from({ length: 5 }, () => generateHpKeypair());
+  const unl = validators.map((v) => v.publicKeyHex).sort();
+  const xahVault = settlement.hpPubkeyToXahauAddress(generateHpKeypair().publicKeyHex);
+  const xahDest = settlement.hpPubkeyToXahauAddress(generateHpKeypair().publicKeyHex);
+  const xlmVault = settlement.generateStellarKeypair().publicKey;
+  const xlmDest = settlement.generateStellarKeypair().publicKey;
+
+  const makeShares = (subset, { action, params, nonce, sourceTx = null, verifiedSourceTx = null }) => {
+    const canonicalSourceTx = sourceTx
+      ? {
+          blockHash: sourceTx.blockHash.toLowerCase(),
+          chain: sourceTx.chain.toLowerCase(),
+          minConfirmations: Number(sourceTx.minConfirmations || 1),
+          txid: sourceTx.txid.toLowerCase(),
+        }
+      : null;
+    const envelope = canonicalSourceTx
+      ? { appName: bridgeApp.name, action, nonce, params, sourceTx: canonicalSourceTx }
+      : { appName: bridgeApp.name, action, nonce, params };
+    const callHash = sha256Hex(canonicalJson(envelope));
+    const verifiedChains = { bitcoin: { verified: true, height: 335320, headers: 335320, powValid: true } };
+    return subset.map((kp) => {
+      const signableObj = canonicalSourceTx
+        ? { callHash, nodePubkey: kp.publicKeyHex, verifiedChains, verifiedSourceTx }
+        : { callHash, nodePubkey: kp.publicKeyHex, verifiedChains };
+      return {
+        nodePubkey: kp.publicKeyHex,
+        callHash,
+        verifiedChains,
+        ...(canonicalSourceTx ? { verifiedSourceTx } : {}),
+        signature: signWithHpKey(canonicalJson(signableObj), kp.privateKeyHex),
+      };
+    });
+  };
+
+  // 1. Configure vaults
+  const cfgParams = {
+    xahauVaultAddress: xahVault,
+    xahauNextSequence: 20,
+    xahauNetworkId: 21338,
+    stellarVaultPublicKey: xlmVault,
+    stellarNextSequence: "9001",
+  };
+  const cfgRes = evaluateAppCall({
+    app: bridgeApp,
+    appState: bridgeApp.initialState,
+    action: "configure_vaults",
+    params: cfgParams,
+    nonce: "intent-cfg-1",
+    peerAppSignatures: makeShares(validators.slice(0, 4), {
+      action: "configure_vaults",
+      params: cfgParams,
+      nonce: "intent-cfg-1",
+    }),
+    unlPubkeys: unl,
+    supportedChains: ["bitcoin"],
+    thresholdPct: 80,
+    lclSeqNo: 20,
+    lclHash: "h20",
+    timestamp: 1700000020000,
+  });
+  assert.equal(cfgRes.ok, true);
+
+  // 2. Register intent on a memo-less Bitcoin Signet TXID
+  const btcTxid = "cd".repeat(32);
+  const regParams = {
+    bitcoinTxid: btcTxid,
+    triggerNonce: 8888,
+    xahauDestination: xahDest,
+    stellarDestination: xlmDest,
+    xahauAmountDrops: "2500000",
+    stellarAmountStroops: "25000000",
+  };
+  const regRes = evaluateAppCall({
+    app: bridgeApp,
+    appState: cfgRes.nextState,
+    action: "register_bitcoin_settlement_intent",
+    params: regParams,
+    nonce: "intent-reg-1",
+    peerAppSignatures: makeShares(validators.slice(0, 4), {
+      action: "register_bitcoin_settlement_intent",
+      params: regParams,
+      nonce: "intent-reg-1",
+    }),
+    unlPubkeys: unl,
+    supportedChains: ["bitcoin"],
+    thresholdPct: 80,
+    lclSeqNo: 21,
+    lclHash: "h21",
+    timestamp: 1700000021000,
+  });
+  assert.equal(regRes.ok, true);
+  assert.equal(regRes.nextState.registeredIntents[btcTxid].triggerNonce, 8888);
+
+  // 3. Settle once confirmed (with opReturnHex = null!)
+  const sourceTx = { chain: "bitcoin", txid: btcTxid, blockHash: "ef".repeat(32), minConfirmations: 1 };
+  const verifiedSourceTx = {
+    verified: true,
+    chain: "bitcoin",
+    txid: btcTxid,
+    blockHash: "ef".repeat(32),
+    blockHeight: 335320,
+    confirmations: 1,
+    minConfirmationsMet: true,
+    merkleRoot: "99".repeat(32),
+    opReturnHex: null,
+  };
+  const settleRes = evaluateAppCall({
+    app: bridgeApp,
+    appState: regRes.nextState,
+    action: "execute_bitcoin_dual_settlement",
+    params: {},
+    nonce: "intent-settle-1",
+    sourceTx,
+    peerAppSignatures: makeShares(validators.slice(0, 4), {
+      action: "execute_bitcoin_dual_settlement",
+      params: {},
+      nonce: "intent-settle-1",
+      sourceTx,
+      verifiedSourceTx,
+    }),
+    unlPubkeys: unl,
+    supportedChains: ["bitcoin"],
+    thresholdPct: 80,
+    lclSeqNo: 22,
+    lclHash: "h22",
+    timestamp: 1700000022000,
+  });
+  assert.equal(settleRes.ok, true);
+  assert.equal(settleRes.result.triggerMode, "bft_registered_intent");
+  assert.equal(settleRes.result.settlementPayloads.length, 2);
+  assert.equal(settleRes.nextState.registeredIntents[btcTxid], undefined);
+
+  // 4. Replay MUST fail
+  const replay = evaluateAppCall({
+    app: bridgeApp,
+    appState: settleRes.nextState,
+    action: "execute_bitcoin_dual_settlement",
+    params: {},
+    nonce: "intent-settle-replay",
+    sourceTx,
+    peerAppSignatures: makeShares(validators.slice(0, 4), {
+      action: "execute_bitcoin_dual_settlement",
+      params: {},
+      nonce: "intent-settle-replay",
+      sourceTx,
+      verifiedSourceTx,
+    }),
+    unlPubkeys: unl,
+    supportedChains: ["bitcoin"],
+    thresholdPct: 80,
+    lclSeqNo: 23,
+    lclHash: "h23",
+    timestamp: 1700000023000,
+  });
+  assert.equal(replay.ok, false);
+  assert.equal(replay.error, "replay_detected_bitcoin_tx_already_settled");
+});
+
+test("Unified cgroup telemetry reader parses both cgroup v2 and Sashimono v1.0.0 cgroup v1 layouts", async () => {
+  const { readCgroupMetrics } = await import("../container/cgroup-telemetry.mjs");
+
+  const v2Dir = fs.mkdtempSync(path.join(os.tmpdir(), "smesh-cg2-"));
+  const v1Dir = fs.mkdtempSync(path.join(os.tmpdir(), "smesh-cg1-"));
+  try {
+    fs.writeFileSync(path.join(v2Dir, "memory.current"), String(500 * 1048576));
+    fs.writeFileSync(path.join(v2Dir, "memory.peak"), String(720 * 1048576));
+    fs.writeFileSync(path.join(v2Dir, "memory.max"), String(3072 * 1048576));
+    fs.writeFileSync(
+      path.join(v2Dir, "memory.stat"),
+      `anon ${300 * 1048576}\nfile ${180 * 1048576}\nkernel ${20 * 1048576}\n`
+    );
+    fs.writeFileSync(path.join(v2Dir, "cpu.stat"), "usage_usec 12500000\n");
+
+    const m2 = readCgroupMetrics({ cgroupRoot: v2Dir });
+    assert.equal(m2.cgroupVersion, "v2");
+    assert.equal(m2.memoryUsedMb, 500);
+    assert.equal(m2.memoryPeakMb, 720);
+    assert.equal(m2.memoryLimitMb, 3072);
+    assert.equal(m2.anonMb, 300);
+    assert.equal(m2.fileCacheMb, 180);
+    assert.equal(m2.cpuUsageSec, 12.5);
+
+    fs.mkdirSync(path.join(v1Dir, "memory"), { recursive: true });
+    fs.mkdirSync(path.join(v1Dir, "cpu"), { recursive: true });
+    fs.writeFileSync(path.join(v1Dir, "memory/memory.usage_in_bytes"), String(640 * 1048576));
+    fs.writeFileSync(path.join(v1Dir, "memory/memory.max_usage_in_bytes"), String(910 * 1048576));
+    fs.writeFileSync(path.join(v1Dir, "memory/memory.limit_in_bytes"), String(4096 * 1048576));
+    fs.writeFileSync(
+      path.join(v1Dir, "memory/memory.stat"),
+      `rss ${200 * 1048576}\ntotal_rss ${410 * 1048576}\ntotal_cache ${210 * 1048576}\n`
+    );
+    fs.writeFileSync(path.join(v1Dir, "cpu/cpuacct.usage"), String(42500000000));
+
+    const m1 = readCgroupMetrics({ cgroupRoot: v1Dir });
+    assert.equal(m1.cgroupVersion, "v1");
+    assert.equal(m1.memoryUsedMb, 640);
+    assert.equal(m1.memoryPeakMb, 910);
+    assert.equal(m1.memoryLimitMb, 4096);
+    assert.equal(m1.anonMb, 410);
+    assert.equal(m1.fileCacheMb, 210);
+    assert.equal(m1.cpuUsageSec, 42.5);
+  } finally {
+    fs.rmSync(v2Dir, { recursive: true, force: true });
+    fs.rmSync(v1Dir, { recursive: true, force: true });
+  }
+});
+
+test("Self-healing ensureBundleDaemon resolves local pubkey from hp.cfg and leaves contract_fs untouched", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const { ensureBundleDaemon } = require("../contract/ensure-bundle-daemon.cjs");
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "smesh-ensure-"));
+  const contractDir = path.join(tmpRoot, "contract");
+  const stateDir = path.join(tmpRoot, "state");
+  const bundleDir = path.join(stateDir, ".sovereign-mesh-bundle");
+  const payloadSrc = path.join(tmpRoot, "payload-src");
+  try {
+    fs.mkdirSync(path.join(contractDir, "cfg"), { recursive: true });
+    fs.mkdirSync(bundleDir, { recursive: true });
+    fs.mkdirSync(path.join(payloadSrc, "container"), { recursive: true });
+    fs.writeFileSync(path.join(payloadSrc, "container", "bootstrap-bundle-daemon.mjs"), "// dummy daemon\n");
+    execFileSync("tar", ["-czf", path.join(bundleDir, "runtime-payload.tar.gz"), "-C", payloadSrc, "container"]);
+
+    const node2Pub = "ed" + "22".repeat(32);
+    fs.writeFileSync(
+      path.join(contractDir, "cfg", "hp.cfg"),
+      JSON.stringify({ node: { public_key: node2Pub.toUpperCase() } })
+    );
+
+    const manifest = {
+      bootstrappedAt: "2026-12-15T20:00:00.000Z",
+      contractId: "cid-123",
+      deploymentMode: "public",
+      ownerPubkey: "ed" + "aa".repeat(32),
+      unl: ["ed" + "11".repeat(32), node2Pub],
+      bitcoinNetwork: "signet",
+      bitcoinRequireFullSync: true,
+      bitcoinAssumeValid: false,
+      meshConfig: { name: "test-mesh", chains: ["bitcoin", "xahau"] },
+      appBundleSource: "module.exports = { name: 'demo' };",
+      binsUrl: "https://example.invalid/bins.tar.gz",
+      binsSha256: "00".repeat(32),
+      nodesByPubkey: {
+        [node2Pub]: {
+          index: 2,
+          gpTcpPort1: 26201,
+          nodeLabel: "test-mesh-2",
+          knownPeers: ["1.2.3.4:22861"],
+          peerHttpUrls: ["http://1.2.3.4:26201"],
+        },
+      },
+    };
+    const manifestPath = path.join(bundleDir, "cluster-nodes.json");
+    const manifestRaw = JSON.stringify(manifest, null, 2);
+    fs.writeFileSync(manifestPath, manifestRaw);
+
+    const res = ensureBundleDaemon({ contractDir, stateDir, spawnDaemon: false });
+    assert.equal(res.prepared, true);
+    assert.equal(res.nodeLabel, "test-mesh-2");
+
+    // Verify outside-contract_fs files were created cleanly
+    const nodeEnv = JSON.parse(fs.readFileSync(path.join(contractDir, "sovereign-mesh", "node-env.json"), "utf8"));
+    assert.equal(nodeEnv.gpTcpPort1, 26201);
+    assert.equal(nodeEnv.nodeLabel, "test-mesh-2");
+    assert.deepEqual(nodeEnv.clusterMeta.peerHttpUrls, ["http://1.2.3.4:26201"]);
+    assert.equal(fs.existsSync(path.join(contractDir, "sovereign-mesh", "container", "bootstrap-bundle-daemon.mjs")), true);
+    assert.equal(fs.existsSync(path.join(contractDir, "mesh", "mesh.json")), true);
+    assert.equal(fs.existsSync(path.join(contractDir, "mesh", "custom-app.cjs")), true);
+    assert.equal(fs.existsSync(path.join(contractDir, "mesh", "cluster-ready.json")), true);
+
+    // Verify stateDir (contract_fs) stayed 100% untouched for HotPocket stateHash determinism
+    assert.equal(fs.readFileSync(manifestPath, "utf8"), manifestRaw);
+    assert.deepEqual(fs.readdirSync(bundleDir).sort(), ["cluster-nodes.json", "runtime-payload.tar.gz"]);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("3-phase activate_cluster_unl enforces owner signature, steps UNL at 20%, and locks 80% deterministically", async () => {
+  const { sovereignMeshContract } = require("../contract/index.js");
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "smesh-activate-"));
+  const stateDir = path.join(tmpRoot, "state");
+  const patchPath = path.join(tmpRoot, "patch.cfg");
+  const prevCwd = process.cwd();
+  const prevOwner = process.env.OWNER_PUBKEY;
+  try {
+    fs.mkdirSync(stateDir, { recursive: true });
+    const owner = generateHpKeypair();
+    const rogue = generateHpKeypair();
+    const validators = Array.from({ length: 5 }, () => generateHpKeypair());
+    const targetUnl = validators.map((v) => v.publicKeyHex).sort();
+
+    fs.writeFileSync(
+      patchPath,
+      JSON.stringify({
+        bin_path: "/usr/bin/node",
+        bin_args: "contract/index.js",
+        version: "2.2.0",
+        unl: [targetUnl[0]],
+        consensus: { mode: "public", roundtime: 2000, stage_slice: 25, threshold: 80 },
+        npl: { mode: "public" },
+      })
+    );
+
+    process.env.OWNER_PUBKEY = owner.publicKeyHex;
+    process.chdir(stateDir);
+
+    const payload = {
+      contractId: "cid-activate",
+      unl: targetUnl,
+      tempThreshold: 20,
+      finalThreshold: 80,
+      finalizeAfterLedgers: 6,
+      nonce: "act-1",
+      timestamp: 1700000000000,
+    };
+
+    // 1. Rogue signature MUST be rejected
+    const rogueOut = [];
+    await sovereignMeshContract({
+      readonly: false,
+      lclSeqNo: 10,
+      lclHash: "h10",
+      timestamp: 1700000000000,
+      publicKey: targetUnl[0],
+      unl: { list: () => [{ publicKey: targetUnl[0] }], onMessage: () => {}, send: async () => {} },
+      users: {
+        list: () => [
+          {
+            inputs: [
+              JSON.stringify({
+                cmd: "activate_cluster_unl",
+                payload,
+                signature: signWithHpKey(canonicalJson(payload), rogue.privateKeyHex),
+              }),
+            ],
+            send: async (m) => rogueOut.push(m),
+          },
+        ],
+        read: async (x) => x,
+      },
+    });
+    assert.equal(rogueOut[0].ok, false);
+    assert.equal(rogueOut[0].error, "invalid_owner_signature");
+
+    // 2. Valid owner signature writes 5-key UNL with tempThreshold=20 and schedules finalize at LCL 16
+    const okOut = [];
+    await sovereignMeshContract({
+      readonly: false,
+      lclSeqNo: 10,
+      lclHash: "h10",
+      timestamp: 1700000000000,
+      publicKey: targetUnl[0],
+      unl: { list: () => [{ publicKey: targetUnl[0] }], onMessage: () => {}, send: async () => {} },
+      users: {
+        list: () => [
+          {
+            inputs: [
+              JSON.stringify({
+                cmd: "activate_cluster_unl",
+                payload,
+                signature: signWithHpKey(canonicalJson(payload), owner.privateKeyHex),
+              }),
+            ],
+            send: async (m) => okOut.push(m),
+          },
+        ],
+        read: async (x) => x,
+      },
+    });
+    assert.equal(okOut[0].ok, true);
+    assert.equal(okOut[0].unlSize, 5);
+    assert.equal(okOut[0].tempThreshold, 20);
+    assert.equal(okOut[0].finalizeAtLcl, 16);
+
+    const patchAfterB = JSON.parse(fs.readFileSync(patchPath, "utf8"));
+    assert.deepEqual(patchAfterB.unl, targetUnl);
+    assert.equal(patchAfterB.consensus.threshold, 20);
+
+    // 3. At LCL 16, Phase C deterministically locks threshold=80 and clears pendingThresholdFinalize
+    const statusOut = [];
+    await sovereignMeshContract({
+      readonly: false,
+      lclSeqNo: 16,
+      lclHash: "h16",
+      timestamp: 1700000012000,
+      publicKey: targetUnl[0],
+      unl: { list: () => targetUnl.map((publicKey) => ({ publicKey })), onMessage: () => {}, send: async () => {} },
+      users: {
+        list: () => [{ inputs: [JSON.stringify({ cmd: "status" })], send: async (m) => statusOut.push(m) }],
+        read: async (x) => x,
+      },
+    });
+    const patchAfterC = JSON.parse(fs.readFileSync(patchPath, "utf8"));
+    assert.equal(patchAfterC.consensus.threshold, 80);
+    assert.equal(statusOut[0].consensusState.activePatchThreshold, 80);
+    assert.equal(statusOut[0].consensusState.pendingThresholdFinalize, undefined);
+  } finally {
+    process.chdir(prevCwd);
+    if (prevOwner === undefined) delete process.env.OWNER_PUBKEY;
+    else process.env.OWNER_PUBKEY = prevOwner;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("ensureFullMeshPeers and readonly sync_peers push full K_5 peer list without modifying stateDir", async () => {
+  const { sovereignMeshContract } = require("../contract/index.js");
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "smesh-peersync-"));
+  const stateDir = path.join(tmpRoot, "state");
+  const bundleDir = path.join(stateDir, ".sovereign-mesh-bundle");
+  const prevCwd = process.cwd();
+  const prevMeshDir = process.env.MESH_LOCAL_DIR;
+  try {
+    fs.mkdirSync(bundleDir, { recursive: true });
+    const k1 = generateHpKeypair();
+    const expectedPeers = ["10.0.0.2:22862", "10.0.0.3:22863", "10.0.0.4:22864", "10.0.0.5:22865"];
+    const manifest = {
+      nodesByPubkey: {
+        [k1.publicKeyHex]: {
+          index: 1,
+          knownPeers: expectedPeers,
+        },
+      },
+    };
+    fs.writeFileSync(path.join(bundleDir, "cluster-nodes.json"), JSON.stringify(manifest));
+
+    // Note: MESH_LOCAL_DIR is read at module load time, so write marker check uses force: true via sync_peers
+    process.chdir(stateDir);
+    const updateCalls = [];
+    const outputs = [];
+    await sovereignMeshContract({
+      readonly: true,
+      lclSeqNo: 12,
+      lclHash: "h12",
+      timestamp: 1700000000000,
+      publicKey: k1.publicKeyHex,
+      updatePeers: async (toAdd, toRemove) => {
+        updateCalls.push({ toAdd, toRemove });
+      },
+      unl: { list: () => [{ publicKey: k1.publicKeyHex }] },
+      users: {
+        list: () => [{ inputs: [JSON.stringify({ cmd: "sync_peers" })], send: async (m) => outputs.push(m) }],
+        read: async (x) => x,
+      },
+    });
+
+    assert.equal(outputs.length, 1);
+    assert.equal(outputs[0].ok, true);
+    assert.equal(outputs[0].cmd, "sync_peers");
+    assert.equal(outputs[0].updated, true);
+    assert.deepEqual(outputs[0].knownPeers, expectedPeers);
+    assert.ok(updateCalls.length >= 1);
+    assert.deepEqual(updateCalls[updateCalls.length - 1].toAdd, expectedPeers);
+    assert.deepEqual(updateCalls[updateCalls.length - 1].toRemove, []);
+    // Confirm stateDir was NOT modified
+    assert.deepEqual(fs.readdirSync(stateDir), [".sovereign-mesh-bundle"]);
+  } finally {
+    process.chdir(prevCwd);
+    if (prevMeshDir === undefined) delete process.env.MESH_LOCAL_DIR;
+    else process.env.MESH_LOCAL_DIR = prevMeshDir;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("computeBidirectionalPeerDegrees reconstructs true undirected edges across datacenter + NAT hosts", async () => {
+  const { computeBidirectionalPeerDegrees } = await import("../cli/deploy-mesh-evernode.mjs");
+  const nodes = [
+    { index: 1, ip: "193.53.40.228", domain: "n1.example.com", peerPort: 22862 },
+    { index: 2, ip: "152.53.151.149", domain: "n2.example.com", peerPort: 22862 },
+    { index: 3, ip: "104.152.81.174", domain: "n3.example.com", peerPort: 22861 },
+    { index: 4, ip: "209.46.127.145", domain: "n4.example.com", peerPort: 22862 },
+    { index: 5, ip: "112.199.231.118", domain: "n5.example.com", peerPort: 22862 },
+  ];
+
+  // Case 1: 4 datacenter hosts + 1 NAT host (n5 dials all 4 outbound; n1..n4 only list each other) -> 10/10 K_5!
+  const g4dc1nat = computeBidirectionalPeerDegrees(nodes, {
+    1: ["152.53.151.149:22862", "104.152.81.174:22861", "209.46.127.145:22862"],
+    2: ["193.53.40.228:22862", "104.152.81.174:22861", "209.46.127.145:22862"],
+    3: ["193.53.40.228:22862", "152.53.151.149:22862", "209.46.127.145:22862"],
+    4: ["193.53.40.228:22862", "152.53.151.149:22862", "104.152.81.174:22861"],
+    5: ["193.53.40.228:22862", "152.53.151.149:22862", "104.152.81.174:22861", "209.46.127.145:22862"],
+  });
+  assert.equal(g4dc1nat.edgeCount, 10);
+  assert.equal(g4dc1nat.maxEdges, 10);
+  assert.deepEqual(g4dc1nat.degreesByIndex, { 1: 4, 2: 4, 3: 4, 4: 4, 5: 4 });
+
+  // Case 2: 3 datacenter hosts (n1,n2,n4) + 2 NAT hosts (n3,n5) -> 9/10 edges, degrees [4,4,3,4,3]
+  const g3dc2nat = computeBidirectionalPeerDegrees(nodes, {
+    1: ["152.53.151.149:22862", "209.46.127.145:22862"],
+    2: ["193.53.40.228:22862", "209.46.127.145:22862"],
+    3: ["193.53.40.228:22862", "152.53.151.149:22862", "209.46.127.145:22862"],
+    4: ["193.53.40.228:22862", "152.53.151.149:22862"],
+    5: ["193.53.40.228:22862", "152.53.151.149:22862", "209.46.127.145:22862"],
+  });
+  assert.equal(g3dc2nat.edgeCount, 9);
+  assert.equal(g3dc2nat.maxEdges, 10);
+  assert.deepEqual(g3dc2nat.degreesByIndex, { 1: 4, 2: 4, 3: 3, 4: 4, 5: 3 });
+});

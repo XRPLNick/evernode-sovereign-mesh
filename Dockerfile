@@ -93,6 +93,8 @@ COPY --from=contract-deps /opt/sovereign-mesh/contract /opt/sovereign-mesh/contr
 COPY --from=container-deps /opt/sovereign-mesh/container/node_modules /opt/sovereign-mesh/container/node_modules
 COPY container/package.json /opt/sovereign-mesh/container/package.json
 COPY container/entrypoint.sh /opt/sovereign-mesh/container/entrypoint.sh
+COPY container/bootstrap-bundle-daemon.mjs /opt/sovereign-mesh/container/bootstrap-bundle-daemon.mjs
+COPY container/cgroup-telemetry.mjs /opt/sovereign-mesh/container/cgroup-telemetry.mjs
 COPY container/log-rotator.mjs /opt/sovereign-mesh/container/log-rotator.mjs
 COPY container/crypto-primitives.mjs /opt/sovereign-mesh/container/crypto-primitives.mjs
 COPY container/verifiers.mjs /opt/sovereign-mesh/container/verifiers.mjs

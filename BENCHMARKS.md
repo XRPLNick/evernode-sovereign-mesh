@@ -1,6 +1,8 @@
-# Evernode Sovereign Mesh v2.0 — Reproducible Benchmarks
+# Evernode Sovereign Mesh v2.2 — Reproducible Benchmarks
 
-All figures below were measured empirically on a live **3-node networked HotPocket BFT cluster** running real upstream L1 clients (`bitcoind v28.1`, `a16z/helios v0.12.2`, `mithril-client v0.13.9`, plus Stellar XDR, Midnight SCALE Blake2b-256, and Xahau UNL verifiers).
+> **Live 5-Host Evernode Mainnet Proof & WAN Benchmarks:** See [`PROOF_5HOST_MAINNET.md`](./PROOF_5HOST_MAINNET.md) and [`BENCHMARKS_5HOST_MAINNET.md`](./BENCHMARKS_5HOST_MAINNET.md) for live cross-continent Evernode Mainnet measurements (`80% = 4-of-5` BFT consensus, `100%` `-assumevalid=0` Bitcoin Signet sync, cgroup total/peak/anon/cache/RSS memory breakdown, `<= 20 MB` rotated logs, and live Xahau + Stellar `4-of-5` MultiSig TX hashes).
+
+All figures below were measured empirically on a local **3-node networked HotPocket BFT cluster** running real upstream L1 clients (`bitcoind v28.1`, `a16z/helios v0.12.2`, `mithril-client v0.13.9`, plus Stellar XDR, Midnight SCALE Blake2b-256, and Xahau UNL verifiers).
 
 ## Reproduce These Benchmarks Yourself
 ```bash

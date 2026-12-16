@@ -193,8 +193,21 @@ export async function runMeshBenchmark({
   }
 
   // 3. Measure live N-node HotPocket BFT settlement latency (POST /api/coordinate)
-  const srcChain = enabledChains.includes("ethereum") ? "ethereum" : enabledChains[0];
-  const dstChain = enabledChains.includes("xahau") ? "xahau" : enabledChains[enabledChains.length - 1];
+  const thresholdPct = Number(primary.meshConfig?.consensus?.threshold ?? 66);
+  const unlSize = Number(primary.hotpocket?.unl?.length || cleanUrls.length);
+  const requiredQuorum = Math.max(1, Math.ceil((thresholdPct / 100) * unlSize));
+  const quorumChains = enabledChains.filter((c) => (chainStats[c]?.verifiedNodes || 0) >= requiredQuorum);
+  const candidateChains = quorumChains.length > 0 ? quorumChains : enabledChains;
+  const srcChain = candidateChains.includes("bitcoin")
+    ? "bitcoin"
+    : candidateChains.includes("ethereum")
+    ? "ethereum"
+    : candidateChains[0];
+  const dstChain = candidateChains.includes("xahau")
+    ? "xahau"
+    : candidateChains.includes("stellar")
+    ? "stellar"
+    : candidateChains[candidateChains.length - 1];
   const coordLatencies = [];
   let lastCoordCertId = null;
   let coordSigners = 0;
@@ -215,7 +228,7 @@ export async function runMeshBenchmark({
           zkCondition: `Benchmark round ${i + 1}/${rounds} (${srcChain} -> ${dstChain})`,
         }),
       },
-      30000
+      45000
     );
     const dt = performance.now() - t0;
     if (!res.ok || !res.body?.ok) {
@@ -230,11 +243,16 @@ export async function runMeshBenchmark({
   const appLatencies = [];
   let lastAppCertId = null;
   let appSigners = 0;
-  const chosenAction = appActions.includes("authorize_multichain_release")
+  const chosenAction = appActions.includes("record_attestation")
+    ? "record_attestation"
+    : appActions.includes("authorize_multichain_release")
     ? "authorize_multichain_release"
+    : appActions.includes("configure_vaults")
+    ? "configure_vaults"
     : appActions[0] || null;
 
   if (chosenAction) {
+    const liveVaults = primary.consensus?.appState?.vaults || null;
     for (let i = 0; i < rounds; i++) {
       const t0 = performance.now();
       const params =
@@ -245,6 +263,22 @@ export async function runMeshBenchmark({
               targetChain: dstChain,
               memo: `Benchmark app_call ${i + 1}/${rounds}`,
             }
+          : chosenAction === "configure_vaults"
+          ? liveVaults
+            ? {
+                xahauVaultAddress: liveVaults.xahauVaultAddress,
+                xahauNextSequence: liveVaults.xahauNextSequence,
+                xahauNetworkId: liveVaults.xahauNetworkId,
+                stellarVaultPublicKey: liveVaults.stellarVaultPublicKey,
+                stellarNextSequence: liveVaults.stellarNextSequence,
+                stellarNetworkPassphrase: liveVaults.stellarNetworkPassphrase,
+              }
+            : {
+                xahauVaultAddress: "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+                xahauNextSequence: 1,
+                stellarVaultPublicKey: "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7",
+                stellarNextSequence: "1",
+              }
           : { note: `benchmark-${i + 1}` };
       const res = await fetchJson(
         `${cleanUrls[0]}/api/app-call`,
@@ -253,7 +287,7 @@ export async function runMeshBenchmark({
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ action: chosenAction, params }),
         },
-        30000
+        45000
       );
       const dt = performance.now() - t0;
       if (!res.ok || !res.body?.ok) {

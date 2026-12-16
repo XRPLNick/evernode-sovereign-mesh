@@ -161,7 +161,7 @@ export function decodeOpReturnHex(scriptPubKeyHex) {
   };
 }
 
-function createBitcoinRpcCaller({ rpcPort = 38332, rpcUser = "mesh", rpcPass = "" }) {
+export function createBitcoinRpcCaller({ rpcPort = 38332, rpcUser = "mesh", rpcPass = "" }) {
   const auth = Buffer.from(`${rpcUser}:${rpcPass}`).toString("base64");
   return async (method, params = [], timeoutMs = 6000) => {
     const data = await fetchJson(
@@ -371,6 +371,125 @@ export async function verifyBitcoinTxInclusion({
   }
 }
 
+/**
+ * Query local bitcoind for a live unconfirmed P2P mempool TXID (and latest block TXIDs)
+ * so zero-faucet BFT Settlement Intents can discover real Bitcoin transactions directly from P2P.
+ */
+export async function fetchLocalBitcoinCandidate({
+  rpcPort = 38332,
+  rpcUser = "mesh",
+  rpcPass = "",
+  network = "signet",
+} = {}) {
+  const rpcCall = createBitcoinRpcCaller({ rpcPort, rpcUser, rpcPass });
+  const chainInfo = await rpcCall("getblockchaininfo", [], 6000);
+  const blocks = Number(chainInfo.blocks || 0);
+  const headers = Number(chainInfo.headers || 0);
+  const fullySynced = Boolean(!chainInfo.initialblockdownload && headers > 0 && blocks >= headers);
+  const mempool = await rpcCall("getrawmempool", [false], 6000).catch(() => []);
+  const mempoolTxids = Array.isArray(mempool) ? mempool.slice(0, 10).map((t) => String(t).toLowerCase()) : [];
+  const bestHash = String(chainInfo.bestblockhash || "").toLowerCase();
+  let latestBlockTxids = [];
+  if (bestHash) {
+    try {
+      const blk = await rpcCall("getblock", [bestHash, 1], 8000);
+      if (Array.isArray(blk?.tx)) {
+        latestBlockTxids = blk.tx.slice(0, 10).map((t) => String(t).toLowerCase());
+      }
+    } catch {
+      // pruned or unavailable
+    }
+  }
+  return {
+    ok: true,
+    chain: "bitcoin",
+    network: String(chainInfo.chain || network),
+    fullySynced,
+    blocks,
+    headers,
+    mempoolCount: Array.isArray(mempool) ? mempool.length : 0,
+    mempoolTxid: mempoolTxids[0] || null,
+    mempoolTxids,
+    latestBlockHash: bestHash || null,
+    latestBlockHeight: blocks,
+    latestBlockTxids,
+  };
+}
+
+/**
+ * Check whether `txid` is in the local bitcoind mempool or confirmed in a recent block (scanning
+ * back up to `maxScanBlocks` from tip so pruned `-txindex=0` nodes work with zero external APIs).
+ */
+export async function fetchLocalBitcoinTxStatus({
+  rpcPort = 38332,
+  rpcUser = "mesh",
+  rpcPass = "",
+  txid,
+  blockHash = "",
+  maxScanBlocks = 12,
+} = {}) {
+  const cleanTxid = String(txid || "").trim().toLowerCase();
+  const cleanBlockHash = String(blockHash || "").trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(cleanTxid)) {
+    return { ok: false, error: "invalid_txid" };
+  }
+  const rpcCall = createBitcoinRpcCaller({ rpcPort, rpcUser, rpcPass });
+  const chainInfo = await rpcCall("getblockchaininfo", [], 6000);
+  const tipHeight = Number(chainInfo.blocks || 0);
+
+  if (/^[0-9a-f]{64}$/.test(cleanBlockHash)) {
+    try {
+      const txObj = await rpcCall("getrawtransaction", [cleanTxid, true, cleanBlockHash], 6000);
+      const hdr = await rpcCall("getblockheader", [cleanBlockHash, true], 6000);
+      return {
+        ok: true,
+        txid: cleanTxid,
+        confirmed: true,
+        inMempool: false,
+        blockHash: cleanBlockHash,
+        blockHeight: Number(hdr?.height || 0),
+        confirmations: Number(txObj?.confirmations ?? hdr?.confirmations ?? 1),
+      };
+    } catch {
+      // fall through to recent scan
+    }
+  }
+
+  let cursorHash = String(chainInfo.bestblockhash || "").toLowerCase();
+  for (let i = 0; i < Math.max(1, maxScanBlocks) && cursorHash; i++) {
+    try {
+      const blk = await rpcCall("getblock", [cursorHash, 1], 8000);
+      if (Array.isArray(blk?.tx) && blk.tx.some((t) => String(t).toLowerCase() === cleanTxid)) {
+        return {
+          ok: true,
+          txid: cleanTxid,
+          confirmed: true,
+          inMempool: false,
+          blockHash: cursorHash,
+          blockHeight: Number(blk.height || tipHeight - i),
+          confirmations: Math.max(1, Number(blk.confirmations || i + 1)),
+        };
+      }
+      cursorHash = String(blk?.previousblockhash || "").toLowerCase();
+    } catch {
+      break;
+    }
+  }
+
+  const mempool = await rpcCall("getrawmempool", [false], 6000).catch(() => []);
+  const inMempool = Array.isArray(mempool) && mempool.some((t) => String(t).toLowerCase() === cleanTxid);
+  return {
+    ok: true,
+    txid: cleanTxid,
+    confirmed: false,
+    inMempool,
+    blockHash: null,
+    blockHeight: null,
+    confirmations: 0,
+    tipHeight,
+  };
+}
+
 export function parseMithrilJsonArray(stdout) {
   const lines = String(stdout || "")
     .split(/\r?\n/)
@@ -404,6 +523,7 @@ export async function verifyCardanoMithril({
   fs.mkdirSync(dataDir, { recursive: true });
   const env = {
     ...process.env,
+    HOME: dataDir,
     AGGREGATOR_ENDPOINT: aggregatorUrl,
     GENESIS_VERIFICATION_KEY: genesisVk,
   };
