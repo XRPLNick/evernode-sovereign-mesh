@@ -39,14 +39,11 @@ jobs:
               cp -L /usr/local/bin/bitcoin-cli /out/bitcoin-cli
               cp -L /usr/local/bin/mithril-client /out/mithril-client
               cp -L /mesh-http-get.mjs /out/mesh-http-get.mjs
-              cat > /out/mesh-http-get << "EOF"
-#!/bin/sh
-DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-exec /usr/bin/node "$DIR/mesh-http-get.mjs" "$@"
-EOF
-              chmod 0755 /out/bitcoind /out/bitcoin-cli /out/mithril-client /out/mesh-http-get.mjs /out/mesh-http-get
+              chmod 0755 /out/bitcoind /out/bitcoin-cli /out/mithril-client /out/mesh-http-get.mjs
               /pkg.sh /usr/local/bin/helios /out helios helios-libs
             '
+          printf '%s\n' '#!/bin/sh' 'DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"' 'exec /usr/bin/node "$DIR/mesh-http-get.mjs" "$@"' > "$STAGE/mesh-http-get"
+          chmod 0755 "$STAGE/mesh-http-get"
           ARCHIVE="sovereign-mesh-linux-amd64-bins-${TAG}.tar.gz"
           tar -czf "${ARCHIVE}" -C "$STAGE" .
           sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
