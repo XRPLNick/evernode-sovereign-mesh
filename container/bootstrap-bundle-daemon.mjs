@@ -25,30 +25,31 @@ import { downloadStreamToFile } from "./mesh-http-get.mjs";
 export const RELEASE_TAG = "v3.2.0";
 export const RELEASE_BASE_URL = `https://github.com/XRPLNick/evernode-sovereign-mesh/releases/download/${RELEASE_TAG}`;
 
-// Pinned SHA-256 hashes are populated from sovereign-mesh-bins-manifest-v3.2.0.json upon release publish
+// Pinned SHA-256 hashes from sovereign-mesh-bins-manifest-v3.2.0.json (GitHub Actions run 49794909684)
 export const DEFAULT_PORTABLE_BINS_URL = `${RELEASE_BASE_URL}/sovereign-mesh-linux-amd64-bins-${RELEASE_TAG}.tar.gz`;
-export const DEFAULT_PORTABLE_BINS_SHA256 = "";
+export const DEFAULT_PORTABLE_BINS_SHA256 =
+  "89435331aaa6d5c98c4dadb1436f4f2be3ede44e4b087184f82047e892cc664d";
 
 export const PHASE1_DAEMON_PACKS = {
   stellar: {
     sentinel: "stellar-core",
     url: `${RELEASE_BASE_URL}/sovereign-mesh-phase1-stellar-core-linux-amd64-${RELEASE_TAG}.tar.gz`,
-    sha256: "",
+    sha256: "6004cdfcd938523fb99873256243279800fa3af24638b92cdb0954641dce6bde",
   },
   xahau: {
     sentinel: "xahaud",
     url: `${RELEASE_BASE_URL}/sovereign-mesh-phase1-xahaud-linux-amd64-${RELEASE_TAG}.tar.gz`,
-    sha256: "",
+    sha256: "9ddbad08d449f8301d8aec02ac5eb02bebd9b1843b810795efc06dde3075a628",
   },
   midnight: {
     sentinel: "indexer-standalone",
     url: `${RELEASE_BASE_URL}/sovereign-mesh-phase1-midnight-linux-amd64-${RELEASE_TAG}.tar.gz`,
-    sha256: "",
+    sha256: "ae657fc4947a4832e202b12f37828ba1d0801a9d75e9497805e97c888551dcc4",
   },
   cardano: {
     sentinel: "cardano-node",
     url: `${RELEASE_BASE_URL}/sovereign-mesh-phase1-cardano-node-linux-amd64-${RELEASE_TAG}.tar.gz`,
-    sha256: "",
+    sha256: "8e0d22a6fbcf94e56e9567fe116c51f4baba554402e2a0ff922da0033f14a7a1",
   },
 };
 

@@ -11,38 +11,105 @@
  *   6. Xahau Mainnet local P2P tracking node (xahaud 2026.12.7, localDaemon === true)
  */
 
-const sdk = globalThis.__SOVEREIGN_MESH_SDK__ || require("../../sdk/core.cjs");
-const { defineMeshApp, settlement } = sdk;
+const path = require("node:path");
+const sdkCore =
+  globalThis.__SOVEREIGN_MESH_SDK__ || require(path.resolve(__dirname, "../../sdk/core.cjs"));
 
-function checkAllSixPhase1Local(quorum) {
-  const chains = quorum?.chains || {};
-  const required = ["bitcoin", "ethereum", "cardano", "stellar", "midnight", "xahau"];
-  const missing = required.filter((c) => !chains[c]?.quorumVerified);
+const { defineMeshApp, settlement } = sdkCore;
+const PHASE1_CHAINS = ["bitcoin", "ethereum", "cardano", "stellar", "midnight", "xahau"];
+
+function checkAllSixPhase1Local(verifiedChains) {
+  const c = verifiedChains || {};
+  const missing = PHASE1_CHAINS.filter((id) => !c[id]?.verified);
   if (missing.length > 0) {
-    return { ok: false, error: `quorum_chains_missing: ${missing.join(",")}` };
+    return { ok: false, error: `quorum_chains_missing:${missing.join(",")}` };
   }
-  if (chains.bitcoin.network !== "main" || !chains.bitcoin.fullySynced) {
+  if (c.bitcoin.network !== "main" || !c.bitcoin.fullySynced) {
     return {
       ok: false,
-      error: `bitcoin_mainnet_not_fully_synced (network=${chains.bitcoin.network}, fullySynced=${chains.bitcoin.fullySynced})`,
+      error: `bitcoin_mainnet_not_fully_synced(network=${c.bitcoin.network},fullySynced=${c.bitcoin.fullySynced})`,
     };
   }
-  if (!chains.ethereum.mptProofVerified) {
+  if (!c.ethereum.mptProofVerified) {
     return { ok: false, error: "ethereum_helios_mpt_unverified" };
   }
-  if (!chains.cardano.localDaemon) {
+  if (!c.cardano.localDaemon) {
     return { ok: false, error: "cardano_local_relay_required" };
   }
-  if (!chains.stellar.localDaemon) {
+  if (!c.stellar.localDaemon) {
     return { ok: false, error: "stellar_local_core_required" };
   }
-  if (!chains.midnight.localIndexer && !chains.midnight.localDaemon) {
+  if (!c.midnight.localIndexer && !c.midnight.localDaemon) {
     return { ok: false, error: "midnight_local_indexer_or_node_required" };
   }
-  if (!chains.xahau.localDaemon) {
+  if (!c.xahau.localDaemon) {
     return { ok: false, error: "xahau_local_xahaud_required" };
   }
   return { ok: true };
+}
+
+function summarizePhase1Anchors(verifiedChains) {
+  const c = verifiedChains || {};
+  return {
+    bitcoin: {
+      verified: Boolean(c.bitcoin?.verified),
+      network: String(c.bitcoin?.network || ""),
+      daemonSubversion: String(c.bitcoin?.daemonSubversion || ""),
+      height: Number(c.bitcoin?.height || 0),
+      headers: Number(c.bitcoin?.headers || 0),
+      fullySynced: Boolean(c.bitcoin?.fullySynced),
+      pruned: Boolean(c.bitcoin?.pruned),
+      assumeUtxoActive: Boolean(c.bitcoin?.assumeUtxoActive),
+      bestHash: String(c.bitcoin?.bestHash || ""),
+      proofMethod: String(c.bitcoin?.proofMethod || ""),
+    },
+    ethereum: {
+      verified: Boolean(c.ethereum?.verified),
+      network: String(c.ethereum?.network || ""),
+      height: Number(c.ethereum?.height || 0),
+      mptProofVerified: Boolean(c.ethereum?.mptProofVerified),
+      depositContractEth: c.ethereum?.depositContractEth ?? null,
+      blockHash: String(c.ethereum?.blockHash || ""),
+      proofMethod: String(c.ethereum?.proofMethod || ""),
+    },
+    cardano: {
+      verified: Boolean(c.cardano?.verified),
+      network: String(c.cardano?.network || ""),
+      localDaemon: Boolean(c.cardano?.localDaemon),
+      relayBlock: Number(c.cardano?.relayBlock || 0),
+      relaySlot: Number(c.cardano?.relaySlot || 0),
+      relaySyncProgress: c.cardano?.relaySyncProgress ?? null,
+      relayHash: String(c.cardano?.relayHash || ""),
+      epoch: Number(c.cardano?.epoch || 0),
+      proofMethod: String(c.cardano?.proofMethod || ""),
+    },
+    stellar: {
+      verified: Boolean(c.stellar?.verified),
+      network: String(c.stellar?.network || ""),
+      localDaemon: Boolean(c.stellar?.localDaemon),
+      sequence: Number(c.stellar?.sequence || 0),
+      hash: String(c.stellar?.hash || ""),
+      proofMethod: String(c.stellar?.proofMethod || ""),
+    },
+    midnight: {
+      verified: Boolean(c.midnight?.verified),
+      network: String(c.midnight?.network || ""),
+      localDaemon: Boolean(c.midnight?.localDaemon),
+      localIndexer: Boolean(c.midnight?.localIndexer),
+      indexedHeight: Number(c.midnight?.indexedHeight || 0),
+      height: Number(c.midnight?.height || 0),
+      finalizedHash: String(c.midnight?.finalizedHash || ""),
+      proofMethod: String(c.midnight?.proofMethod || ""),
+    },
+    xahau: {
+      verified: Boolean(c.xahau?.verified),
+      network: String(c.xahau?.network || ""),
+      localDaemon: Boolean(c.xahau?.localDaemon),
+      ledgerIndex: Number(c.xahau?.ledgerIndex || 0),
+      ledgerHash: String(c.xahau?.ledgerHash || ""),
+      proofMethod: String(c.xahau?.proofMethod || ""),
+    },
+  };
 }
 
 module.exports = defineMeshApp({
@@ -52,192 +119,166 @@ module.exports = defineMeshApp({
     "Requires all 6 Phase 1 local L1 daemons (Bitcoin Mainnet pruned, Ethereum Helios, Cardano Relay, Stellar Core, Midnight Indexer/Node, Xahaud) in BFT quorum before attesting or emitting native M-of-N MultiSig settlements",
 
   initialState: {
+    vaults: null,
+    totalAttestations: 0,
     attestations: [],
-    vaults: {
-      xahau: null,
-      stellar: null,
-    },
     settledTriggers: {},
+    totalSettlements: 0,
     settlements: [],
   },
 
   actions: {
     attest_phase1_local_daemons(ctx) {
-      const guard = checkAllSixPhase1Local(ctx.quorum);
+      const guard = checkAllSixPhase1Local(ctx.verifiedChains);
       if (!guard.ok) return guard;
 
-      const c = ctx.quorum.chains;
-      const summary = {
-        certificateId: ctx.certificateId,
+      const anchors = summarizePhase1Anchors(ctx.verifiedChains);
+      const id = Number(ctx.state.totalAttestations || 0) + 1;
+      const record = {
+        attestationId: id,
+        note: String(ctx.params?.note || "phase1-6of6-local-daemons-mainnet-proof").slice(0, 160),
         lclSeqNo: ctx.lclSeqNo,
-        signers: ctx.signers.length,
-        note: String(ctx.params?.note || "phase1-6of6-local-daemons-mainnet-proof"),
-        bitcoin: {
-          network: c.bitcoin.network,
-          subversion: c.bitcoin.daemonSubversion,
-          height: c.bitcoin.height,
-          headers: c.bitcoin.headers,
-          fullySynced: c.bitcoin.fullySynced,
-          pruned: c.bitcoin.pruned,
-          assumeUtxoActive: c.bitcoin.assumeUtxoActive,
-          localDaemonNodes: c.bitcoin.localDaemonNodes,
-        },
-        ethereum: {
-          height: c.ethereum.height,
-          mptProofVerified: c.ethereum.mptProofVerified,
-          depositContractEth: c.ethereum.depositContractEth,
-        },
-        cardano: {
-          network: c.cardano.network,
-          localDaemon: c.cardano.localDaemon,
-          localDaemonNodes: c.cardano.localDaemonNodes,
-          relayBlock: c.cardano.relayBlock,
-          relaySyncProgress: c.cardano.relaySyncProgress,
-          epoch: c.cardano.epoch,
-        },
-        stellar: {
-          network: c.stellar.network,
-          localDaemon: c.stellar.localDaemon,
-          localDaemonNodes: c.stellar.localDaemonNodes,
-          sequence: c.stellar.sequence,
-          proofMethod: c.stellar.proofMethod,
-        },
-        midnight: {
-          network: c.midnight.network,
-          localDaemon: c.midnight.localDaemon,
-          localIndexer: c.midnight.localIndexer,
-          localIndexerNodes: c.midnight.localIndexerNodes,
-          indexedHeight: c.midnight.indexedHeight,
-          height: c.midnight.height,
-          proofMethod: c.midnight.proofMethod,
-        },
-        xahau: {
-          network: c.xahau.network,
-          localDaemon: c.xahau.localDaemon,
-          localDaemonNodes: c.xahau.localDaemonNodes,
-          ledgerIndex: c.xahau.ledgerIndex,
-          proofMethod: c.xahau.proofMethod,
-        },
+        committedAtTimestamp: ctx.timestamp,
+        signerCount: ctx.signers.length,
+        chainsVerifiedCount: PHASE1_CHAINS.length,
+        bitcoinSubversion: anchors.bitcoin.daemonSubversion,
+        anchors,
       };
-      ctx.state.attestations.push(summary);
-      if (ctx.state.attestations.length > 20) {
-        ctx.state.attestations = ctx.state.attestations.slice(-20);
-      }
-      return { ok: true, result: summary };
+      return {
+        state: {
+          ...ctx.state,
+          totalAttestations: id,
+          attestations: [record, ...(ctx.state.attestations || [])].slice(0, 10),
+        },
+        result: { attestation: record },
+        emitCertificate: true,
+      };
     },
 
     configure_phase1_vaults(ctx) {
       const p = ctx.params || {};
-      if (p.xahauVaultAccount) {
-        ctx.state.vaults.xahau = {
-          account: String(p.xahauVaultAccount),
-          nextSequence: Number(p.xahauNextSequence || 1),
-          networkId: Number(p.xahauNetworkId || 21338),
-          quorum: Number(p.quorum || ctx.requiredQuorum || 2),
-        };
+      const xahauVaultAddress = String(p.xahauVaultAddress || "").trim();
+      const xahauNextSequence = Number(p.xahauNextSequence || 0);
+      const xahauNetworkId = Number(p.xahauNetworkId ?? settlement.XAHAU_TESTNET_NETWORK_ID);
+      const stellarVaultPublicKey = String(p.stellarVaultPublicKey || "").trim();
+      const stellarNextSequence = String(p.stellarNextSequence || "").trim();
+      const stellarNetworkPassphrase = String(
+        p.stellarNetworkPassphrase || settlement.STELLAR_TESTNET_PASSPHRASE
+      );
+
+      if (!xahauVaultAddress || !Number.isInteger(xahauNextSequence) || xahauNextSequence <= 0) {
+        return { ok: false, error: "invalid_xahau_vault_config" };
       }
-      if (p.stellarVaultAccount) {
-        ctx.state.vaults.stellar = {
-          account: String(p.stellarVaultAccount),
-          nextSequence: String(p.stellarNextSequence || "1"),
-          networkPassphrase: String(p.stellarNetworkPassphrase || settlement.STELLAR_TESTNET_PASSPHRASE),
-          quorum: Number(p.quorum || ctx.requiredQuorum || 2),
-        };
+      if (!stellarVaultPublicKey || !/^\d+$/.test(stellarNextSequence) || BigInt(stellarNextSequence) <= 0n) {
+        return { ok: false, error: "invalid_stellar_vault_config" };
       }
-      return { ok: true, result: { vaults: ctx.state.vaults } };
+      try {
+        settlement.decodeXahauClassicAddress(xahauVaultAddress);
+        settlement.decodeStellarStrKey(stellarVaultPublicKey, 6 << 3);
+      } catch (err) {
+        return { ok: false, error: "invalid_vault_address_encoding", details: err.message };
+      }
+
+      const vaults = {
+        xahauVaultAddress,
+        xahauNextSequence,
+        xahauNetworkId,
+        stellarVaultPublicKey,
+        stellarNextSequence,
+        stellarNetworkPassphrase,
+        configuredAtLclSeq: ctx.lclSeqNo,
+      };
+      return {
+        state: { ...ctx.state, vaults },
+        result: { vaults },
+        emitCertificate: true,
+      };
     },
 
     authorize_phase1_multisig_settlement(ctx) {
-      const guard = checkAllSixPhase1Local(ctx.quorum);
-      if (!guard.ok) return guard;
+      const vaults = ctx.state.vaults;
+      if (!vaults) return { ok: false, error: "vaults_not_configured" };
 
       const p = ctx.params || {};
       const triggerId = String(p.triggerId || "").trim();
-      if (!triggerId) return { ok: false, error: "missing_triggerId" };
-      if (ctx.state.settledTriggers[triggerId]) {
+      if (!triggerId || triggerId.length > 96) {
+        return { ok: false, error: "invalid_trigger_id" };
+      }
+      if (ctx.state.settledTriggers?.[triggerId]) {
         return { ok: false, error: "replay_detected_trigger_already_settled" };
       }
 
-      const xVault = ctx.state.vaults.xahau;
-      const sVault = ctx.state.vaults.stellar;
-      if (!xVault || !sVault) {
-        return { ok: false, error: "vaults_not_configured" };
+      const guard = checkAllSixPhase1Local(ctx.verifiedChains);
+      if (!guard.ok) return guard;
+
+      const xahauDestination = String(p.xahauDestination || "").trim();
+      const xahauAmountDrops = String(p.xahauAmountDrops || "2000000").trim();
+      const stellarDestination = String(p.stellarDestination || "").trim();
+      const stellarAmountStroops = String(p.stellarAmountStroops || "50000000").trim();
+
+      try {
+        settlement.decodeXahauClassicAddress(xahauDestination);
+        settlement.decodeStellarStrKey(stellarDestination, 6 << 3);
+      } catch (err) {
+        return { ok: false, error: "invalid_destination_address_encoding", details: err.message };
       }
 
-      const xahauDest = String(p.xahauDestination || "").trim();
-      const stellarDest = String(p.stellarDestination || "").trim();
-      if (!xahauDest || !stellarDest) {
-        return { ok: false, error: "missing_destination_accounts" };
-      }
+      const xahauSeq = Number(vaults.xahauNextSequence);
+      const stellarSeq = BigInt(vaults.stellarNextSequence);
 
-      const xahauDrops = String(p.xahauDrops || "1000000");
-      const stellarStroops = String(p.stellarStroops || "10000000");
-      const xahauFeeDrops = String(p.xahauFeeDrops || "2000");
-      const stellarFeeStroops = Number(p.stellarFeeStroops || 1000);
-      const xahauLastLedger = Number(p.xahauLastLedgerSequence || 0);
-      const memoText = `SMESH-P1:${triggerId.slice(0, 18)}`;
-
-      const xahauTx = settlement.buildXahauMultiSignPayment({
-        account: xVault.account,
-        destination: xahauDest,
-        amountDrops: xahauDrops,
-        sequence: xVault.nextSequence,
-        feeDrops: xahauFeeDrops,
-        networkId: xVault.networkId,
-        lastLedgerSequence: xahauLastLedger > 0 ? xahauLastLedger : undefined,
-        memoText,
+      const xahauPayload = settlement.buildDeterministicXahauPayment({
+        account: vaults.xahauVaultAddress,
+        destination: xahauDestination,
+        amountDrops: xahauAmountDrops,
+        feeDrops: "1000",
+        sequence: xahauSeq,
+        networkId: vaults.xahauNetworkId,
+        memoTypeUtf8: "smesh_phase1_val",
+        memoDataUtf8: triggerId,
       });
 
-      const stellarTx = settlement.buildStellarMultiSigPayment({
-        sourceAccount: sVault.account,
-        destination: stellarDest,
-        amountStroops: stellarStroops,
-        sequence: sVault.nextSequence,
-        feeStroops: stellarFeeStroops,
-        networkPassphrase: sVault.networkPassphrase,
-        memoText: memoText.slice(0, 28),
+      const stellarPayload = settlement.buildDeterministicStellarPayment({
+        sourceAccount: vaults.stellarVaultPublicKey,
+        destination: stellarDestination,
+        amountStroops: stellarAmountStroops,
+        feeStroops: 1000,
+        sequenceNumber: stellarSeq.toString(),
+        memoText: `SMP1:${triggerId.slice(0, 22)}`,
+        networkPassphrase: vaults.stellarNetworkPassphrase,
       });
 
-      xVault.nextSequence += 1;
-      sVault.nextSequence = (BigInt(sVault.nextSequence) + 1n).toString();
-
-      const l1Settlements = [
-        {
-          chain: "xahau",
-          network: "testnet",
-          account: xVault.account,
-          destination: xahauDest,
-          amountDrops: xahauDrops,
-          sequence: xahauTx.txJson.Sequence,
-          quorum: xVault.quorum,
-          txJson: xahauTx.txJson,
-          txBlobHex: xahauTx.unsignedTxBlobHex,
-          signingPrefixHex: xahauTx.signingPrefixHex,
-        },
-        {
-          chain: "stellar",
-          network: "testnet",
-          account: sVault.account,
-          destination: stellarDest,
-          amountStroops: stellarStroops,
-          sequence: stellarTx.sequence,
-          quorum: sVault.quorum,
-          txBodyHex: stellarTx.txBodyHex,
-          digestHex: stellarTx.digestHex,
-          networkPassphrase: sVault.networkPassphrase,
-        },
-      ];
-
-      const rec = {
+      const id = Number(ctx.state.totalSettlements || 0) + 1;
+      const record = {
+        settlementId: id,
         triggerId,
-        certificateId: ctx.certificateId,
         lclSeqNo: ctx.lclSeqNo,
-        signers: ctx.signers.length,
-        l1Settlements,
+        committedAtTimestamp: ctx.timestamp,
+        signerCount: ctx.signers.length,
+        chainsVerifiedCount: PHASE1_CHAINS.length,
+        xahauSequence: xahauSeq,
+        stellarSequence: stellarSeq.toString(),
+        stellarExpectedTxHash: stellarPayload.expectedTxHash,
       };
-      ctx.state.settledTriggers[triggerId] = { certificateId: ctx.certificateId, lclSeqNo: ctx.lclSeqNo };
-      ctx.state.settlements.push(rec);
-      return { ok: true, result: rec, l1Settlements };
+
+      return {
+        state: {
+          ...ctx.state,
+          vaults: {
+            ...vaults,
+            xahauNextSequence: xahauSeq + 1,
+            stellarNextSequence: (stellarSeq + 1n).toString(),
+          },
+          settledTriggers: { ...(ctx.state.settledTriggers || {}), [triggerId]: record },
+          totalSettlements: id,
+          settlements: [record, ...(ctx.state.settlements || [])].slice(0, 10),
+        },
+        result: {
+          settlement: record,
+          anchors: summarizePhase1Anchors(ctx.verifiedChains),
+          settlementPayloads: [xahauPayload, stellarPayload],
+        },
+        emitCertificate: true,
+      };
     },
   },
 });

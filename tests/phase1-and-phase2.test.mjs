@@ -906,3 +906,151 @@ test("v3.1 hardening: resolveSeedIps fallbackPeers & 20%->60%->80% activate_clus
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("v3.2 phase1-local-daemons-validator app strictly requires all 6 local daemons and emits canonical MultiSig payloads", () => {
+  const phase1App = require("../examples/phase1-full-local-daemons/app.cjs");
+  const keys = Array.from({ length: 3 }, () => generateHpKeypair());
+  const unl = keys.map((k) => k.publicKeyHex);
+  const fullLocalChains = {
+    bitcoin: {
+      verified: true,
+      localDaemon: true,
+      network: "main",
+      daemonSubversion: "/Satoshi:32.1.0/",
+      height: 980404,
+      headers: 980404,
+      bestHash: "00000000000000000001" + "a".repeat(44),
+      powValid: true,
+      pruned: true,
+      assumeUtxoActive: true,
+      fullySynced: true,
+      proofMethod: "bitcoind-v32.1-p2p+assumeutxo+double-sha256-pow",
+    },
+    ethereum: {
+      verified: true,
+      network: "mainnet",
+      chainId: 1,
+      height: 26642379,
+      finalizedHeight: 26642299,
+      blockHash: "0x" + "1".repeat(64),
+      stateRoot: "0x" + "2".repeat(64),
+      depositContractEth: "94666623.3493",
+      mptProofVerified: true,
+      proofMethod: "helios-v0.12.2-bls12-381-sync-committee+mpt-proof",
+    },
+    cardano: {
+      verified: true,
+      network: "preview",
+      localDaemon: true,
+      relayBlock: 4123456,
+      relaySlot: 123456789,
+      relayHash: "3".repeat(64),
+      relaySyncProgress: "100.00",
+      epoch: 1513,
+      certificateHash: "4".repeat(64),
+      artifactHash: "5".repeat(64),
+      proofMethod: "cardano-node-v11.1.3-ouroboros-p2p-relay+mithril-spo-stm",
+    },
+    stellar: {
+      verified: true,
+      network: "pubnet",
+      localDaemon: true,
+      sequence: 66025342,
+      hash: "6".repeat(64),
+      ledgerVersion: 30,
+      quorumSources: 1,
+      proofMethod: "stellar-core-local-scp-p2p-watcher",
+    },
+    midnight: {
+      verified: true,
+      network: "preview",
+      localDaemon: false,
+      localIndexer: true,
+      indexedHeight: 108000,
+      height: 566900,
+      finalizedHash: "0x" + "7".repeat(64),
+      stateRoot: "0x" + "8".repeat(64),
+      quorumSources: 2,
+      proofMethod: "midnight-local-sqlite-indexer+scale-blake2b256",
+    },
+    xahau: {
+      verified: true,
+      network: "mainnet",
+      localDaemon: true,
+      ledgerIndex: 27883400,
+      ledgerHash: "9".repeat(64).toUpperCase(),
+      quorumSources: 1,
+      proofMethod: "xahaud-local-p2p-unl",
+    },
+  };
+
+  const supported = ["bitcoin", "ethereum", "cardano", "stellar", "midnight", "xahau"];
+  const runAction = (state, action, params, nonce, vc = fullLocalChains) => {
+    const callHash = sha256Hex(canonicalJson({ appName: phase1App.name, action, nonce, params }));
+    const shares = keys.map((kp) => ({
+      nodePubkey: kp.publicKeyHex,
+      callHash,
+      verifiedChains: vc,
+      signature: signWithHpKey(canonicalJson({ callHash, nodePubkey: kp.publicKeyHex, verifiedChains: vc }), kp.privateKeyHex),
+    }));
+    return evaluateAppCall({
+      app: phase1App,
+      appState: state,
+      action,
+      params,
+      nonce,
+      peerAppSignatures: shares,
+      unlPubkeys: unl,
+      supportedChains: supported,
+      thresholdPct: 66,
+      lclSeqNo: 11,
+      lclHash: "h11",
+      timestamp: 1797420004000,
+    });
+  };
+
+  // Reject when Stellar localDaemon is false (zero remote fallback allowed!)
+  const remoteStellar = { ...fullLocalChains, stellar: { ...fullLocalChains.stellar, localDaemon: false } };
+  const badRes = runAction(phase1App.initialState, "attest_phase1_local_daemons", { note: "should-reject" }, "n1", remoteStellar);
+  assert.equal(badRes.ok, false);
+  assert.match(String(badRes.error), /stellar_local_core_required/);
+
+  // Pass when all 6 local daemons verified
+  const attRes = runAction(phase1App.initialState, "attest_phase1_local_daemons", { note: "all-6-local" }, "n2", fullLocalChains);
+  assert.equal(attRes.ok, true);
+  assert.equal(attRes.certificate.result.attestation.chainsVerifiedCount, 6);
+  assert.equal(attRes.certificate.result.attestation.anchors.bitcoin.network, "main");
+  assert.equal(attRes.certificate.result.attestation.anchors.cardano.localDaemon, true);
+  assert.equal(attRes.certificate.result.attestation.anchors.stellar.localDaemon, true);
+  assert.equal(attRes.certificate.result.attestation.anchors.midnight.localIndexer, true);
+  assert.equal(attRes.certificate.result.attestation.anchors.xahau.localDaemon, true);
+
+  // Configure vaults -> authorize MultiSig settlement -> verify replay rejection
+  const vaultParams = {
+    xahauVaultAddress: settlement.hpPubkeyToXahauAddress(keys[0].publicKeyHex),
+    xahauNextSequence: 42,
+    stellarVaultPublicKey: settlement.hpPubkeyToStellarAddress(keys[0].publicKeyHex),
+    stellarNextSequence: "9001",
+  };
+  const cfgRes = runAction(attRes.nextState, "configure_phase1_vaults", vaultParams, "n3", fullLocalChains);
+  assert.equal(cfgRes.ok, true);
+
+  const settleParams = {
+    triggerId: "p1-unit-trigger-1",
+    xahauDestination: settlement.hpPubkeyToXahauAddress(keys[1].publicKeyHex),
+    xahauAmountDrops: "2000000",
+    stellarDestination: settlement.hpPubkeyToStellarAddress(keys[1].publicKeyHex),
+    stellarAmountStroops: "50000000",
+  };
+  const authRes = runAction(cfgRes.nextState, "authorize_phase1_multisig_settlement", settleParams, "n4", fullLocalChains);
+  assert.equal(authRes.ok, true);
+  assert.equal(authRes.certificate.result.settlementPayloads.length, 2);
+  assert.deepEqual(
+    authRes.certificate.result.settlementPayloads.map((p) => p.chain),
+    ["xahau", "stellar"]
+  );
+
+  const replayRes = runAction(authRes.nextState, "authorize_phase1_multisig_settlement", settleParams, "n5", fullLocalChains);
+  assert.equal(replayRes.ok, false);
+  assert.match(String(replayRes.error), /replay_detected/);
+});
