@@ -424,7 +424,7 @@ podman run --rm --userns=keep-id --memory=5g --shm-size=64m \
     "$BINS/pg_ctl" -D /work/dbsync/pgdata -l /work/podman-pg.log -w -t 60 start
     (
       cd /work/cardano/config
-      exec "$BINS/cardano-node" run +RTS -N2 -M1280m -RTS \
+      exec "$BINS/cardano-node" run +RTS -N2 -M1536m -RTS \
         --topology /work/cardano/config/topology.json \
         --database-path /work/cardano/db \
         --socket-path /work/cardano/node.socket \

@@ -25,36 +25,36 @@ import { downloadStreamToFile } from "./mesh-http-get.mjs";
 export const RELEASE_TAG = "v3.3.0";
 export const RELEASE_BASE_URL = `https://github.com/XRPLNick/evernode-sovereign-mesh/releases/download/${RELEASE_TAG}`;
 
-// Pinned SHA-256 hashes from sovereign-mesh-bins-manifest-v3.3.0.json (GitHub Actions run 49961835447)
+// Pinned SHA-256 hashes from sovereign-mesh-bins-manifest-v3.3.0.json (GitHub Actions run 49980310429)
 export const DEFAULT_PORTABLE_BINS_URL = `${RELEASE_BASE_URL}/sovereign-mesh-linux-amd64-bins-${RELEASE_TAG}.tar.gz`;
 export const DEFAULT_PORTABLE_BINS_SHA256 =
-  "d126132b63ef2586ff5b4c956ec501ee6c88c2d22fc9aa72c356d1b8341b8eee";
+  "0aed97680f8f4f44a1b81c047d669649a35ea16e72b81b3d8aad2370cbc5f5a9";
 
 export const PHASE1_DAEMON_PACKS = {
   stellar: {
     sentinel: "stellar-core",
     url: `${RELEASE_BASE_URL}/sovereign-mesh-phase1-stellar-core-linux-amd64-${RELEASE_TAG}.tar.gz`,
-    sha256: "8099e4409e98b8e1aecac2ca586db76fe067e68544c5966266388bbebc3ada8a",
+    sha256: "ee98a20d19b75dd20ed47bedc3e34661f9dc3ceb0df3dd4e454eaf2e9e227cdd",
   },
   xahau: {
     sentinel: "xahaud",
     url: `${RELEASE_BASE_URL}/sovereign-mesh-phase1-xahaud-linux-amd64-${RELEASE_TAG}.tar.gz`,
-    sha256: "e4c875f01db07fd5f5949a4b168f8e28d5d09f4ea9a88ceaab2fbbc3de120222",
+    sha256: "1b8815a3c2f4850dcdcf32fc78c347e28a6d2f066dba4c63dabebbb118a144f2",
   },
   midnight: {
     sentinel: "indexer-standalone",
     url: `${RELEASE_BASE_URL}/sovereign-mesh-phase1-midnight-linux-amd64-${RELEASE_TAG}.tar.gz`,
-    sha256: "f1946e996f1382f5608e54453790395d77f6340f208ba58ffaf137d3cf6b70d4",
+    sha256: "1abda7e074f85f22c742375ef963b38f2143d3bae7b953335d02cf5279a326bf",
   },
   cardano: {
     sentinel: "cardano-node",
     url: `${RELEASE_BASE_URL}/sovereign-mesh-phase1-cardano-node-linux-amd64-${RELEASE_TAG}.tar.gz`,
-    sha256: "db12c97db7c52e0a32976c2d26eed44b74dd9dc86ae0fb1a5dddc99df8326793",
+    sha256: "662636d7a0ec1f323359aaf1a8eb440eac7aa1b8a8162576cd8b13f59d377688",
   },
   dbsync: {
     sentinel: "cardano-db-sync",
     url: `${RELEASE_BASE_URL}/sovereign-mesh-phase1-cardano-dbsync-linux-amd64-${RELEASE_TAG}.tar.gz`,
-    sha256: "74e029e4b87b1fc84d15cd439a60012880600b92021d610719c17ed83cc60f73",
+    sha256: "41b05a0a21525db754c78a0d2b9d893b469638ee3ebdbb91094f82c90a49553b",
   },
 };
 
