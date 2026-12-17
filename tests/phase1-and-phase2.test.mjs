@@ -180,7 +180,7 @@ test("Phase 1 & Phase 2 local daemon spec builders write bounded configs & verif
       dbPass: "pgsecret123",
       network: "preview",
     });
-    assert.ok(dbsync.args.includes("-M640m"));
+    assert.ok(dbsync.args.includes("-M1536m"));
     assert.ok(fs.existsSync(dbsync.cfgPath));
     assert.ok(fs.existsSync(dbsync.pgpassPath));
     assert.equal(dbsync.env.PGSSLMODE, "require");
@@ -241,7 +241,9 @@ test("Phase 1 & Phase 2 local daemon spec builders write bounded configs & verif
       dbSyncPostgresUrl: "postgres://user:pass@127.0.0.1:5432/cexplorer",
     });
     assert.equal(midPreviewDb.env.CFG_PRESET, "preview");
+    assert.match(midPreviewDb.env.APPEND_ARGS, /--sync fast/);
     assert.match(midPreviewDb.env.APPEND_ARGS, /--state-pruning 256/);
+    assert.match(midPreviewDb.env.APPEND_ARGS, /--blocks-pruning archive-canonical/);
 
     const midPreviewSkip = buildMidnightNodeSpec({
       binPath: "/usr/local/bin/midnight-node",
@@ -259,6 +261,7 @@ test("Phase 1 & Phase 2 local daemon spec builders write bounded configs & verif
     assert.equal(midIdx.env.APP__APPLICATION__NETWORK_ID, "preview");
     assert.equal(midIdx.env.APP__INFRA__API__PORT, "18088");
     assert.equal(midIdx.env.APP__INFRA__API__CONTRACT_STATE_CACHE__MAX_CAPACITY, "128MiB");
+    assert.equal(midIdx.env.APP__MAX_BLOCKING_THREADS, "8");
     assert.ok(fs.existsSync(midIdx.secretPath));
     assert.ok(fs.existsSync(midIdx.blockfrostPath));
 

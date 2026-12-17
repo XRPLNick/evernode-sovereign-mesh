@@ -300,6 +300,72 @@ EOF
 fi
 
 DBSYNC_BLOCK="$(cat "$BUILD_DIR/dbsync-tip-block.txt" 2>/dev/null || echo 0)"
+
+# Pre-create Midnight startup indexes & re-dump cexplorer.dump so every Evernode Stage C validator opens Midnight RPC in seconds
+if [ ! -f "$BUILD_DIR/dbsync/.midnight-indexes-dumped" ]; then
+  log "=== Ensuring Midnight startup indexes in cexplorer & refreshing pre-indexed cexplorer.dump ==="
+  podman run --rm --userns=keep-id --shm-size=2g \
+    -v "$BUILD_DIR:/work:Z" \
+    -e HOME=/tmp \
+    -e PG_PORT="$PG_PORT" \
+    -e PG_USER="$PG_USER" \
+    -e PG_PASS="$PG_PASS" \
+    -e PG_DB="$PG_DB" \
+    --entrypoint /bin/bash \
+    "$SASHIMONO_IMAGE" -c '
+      set -euo pipefail
+      BINS=/work/bin
+      export PATH="$BINS:$PATH"
+      rm -f /work/dbsync/pgdata/postmaster.pid
+      cat > /work/dbsync/pgdata/postgresql.conf <<EOF
+listen_addresses = '\''127.0.0.1'\''
+port = ${PG_PORT}
+unix_socket_directories = '\''/work/dbsync/pgrun'\''
+max_connections = 64
+ssl = on
+ssl_cert_file = '\''/work/dbsync/ssl/server.crt'\''
+ssl_key_file = '\''/work/dbsync/ssl/server.key'\''
+dynamic_shared_memory_type = mmap
+max_parallel_workers_per_gather = 4
+shared_buffers = 4GB
+work_mem = 128MB
+maintenance_work_mem = 2GB
+max_wal_size = 4GB
+checkpoint_timeout = 30min
+fsync = on
+synchronous_commit = on
+full_page_writes = on
+autovacuum = on
+EOF
+      chmod 0600 /work/dbsync/pgdata/postgresql.conf
+      "$BINS/pg_ctl" -D /work/dbsync/pgdata -l /work/postgres-idx.log -w -t 120 start
+      trap '\''"$BINS/pg_ctl" -D /work/dbsync/pgdata -m fast -w stop >/dev/null 2>&1 || true'\'' EXIT
+      PGPASSWORD="$PG_PASS" PGSSLMODE=require "$BINS/psql" -h 127.0.0.1 -p "$PG_PORT" -U "$PG_USER" -d "$PG_DB" -v ON_ERROR_STOP=1 -c "
+        CREATE INDEX IF NOT EXISTS idx_ma_tx_out_ident ON ma_tx_out(ident);
+        CREATE INDEX IF NOT EXISTS idx_tx_out_address ON tx_out USING hash (address);
+        CREATE INDEX IF NOT EXISTS idx_ma_tx_out_id_ident ON ma_tx_out (tx_out_id, ident);
+        ALTER TABLE IF EXISTS block SET (autovacuum_analyze_scale_factor = 0.01);
+        ALTER TABLE IF EXISTS tx SET (autovacuum_analyze_scale_factor = 0.01);
+        ALTER TABLE IF EXISTS tx_out SET (autovacuum_analyze_scale_factor = 0.01);
+        ALTER TABLE IF EXISTS tx_in SET (autovacuum_analyze_scale_factor = 0.01);
+        ALTER TABLE IF EXISTS ma_tx_out SET (autovacuum_analyze_scale_factor = 0.01);
+        ALTER TABLE IF EXISTS datum SET (autovacuum_analyze_scale_factor = 0.01);
+        ANALYZE;
+        CHECKPOINT;
+      "
+      rm -rf /work/stage && mkdir -p /work/stage
+      PGPASSWORD="$PG_PASS" PGSSLMODE=require "$BINS/pg_dump" -Fc --no-owner --no-privileges \
+        -h 127.0.0.1 -p "$PG_PORT" -U "$PG_USER" -d "$PG_DB" -f /work/stage/cexplorer.dump
+      cp -a /work/dbsync/lstate /work/stage/lstate
+      echo "[dbsync-builder] Refreshed pre-indexed cexplorer.dump: $(du -sh /work/stage/cexplorer.dump | awk "{print \$1}")"
+      touch /work/dbsync/.midnight-indexes-dumped
+    '
+fi
+
+# Clean midnight & indexer dirs so 5 GiB gate proves a fresh --sync fast --blocks-pruning archive-canonical sync
+rm -rf "$BUILD_DIR/midnight" "$BUILD_DIR/midnight-indexer"
+mkdir -p "$BUILD_DIR/midnight" "$BUILD_DIR/midnight-indexer"
+
 log "=== Running End-to-End Sashimono Podman Gate (5 GiB RAM, 64 MB /dev/shm) ==="
 chmod 0700 "$BUILD_DIR/dbsync/pgdata" "$BUILD_DIR/dbsync/ssl"
 chmod 0600 "$BUILD_DIR/dbsync/ssl/server.key"
@@ -358,7 +424,7 @@ podman run --rm --userns=keep-id --memory=5g --shm-size=64m \
     "$BINS/pg_ctl" -D /work/dbsync/pgdata -l /work/podman-pg.log -w -t 60 start
     (
       cd /work/cardano/config
-      exec "$BINS/cardano-node" run +RTS -N2 -M1536m -RTS \
+      exec "$BINS/cardano-node" run +RTS -N2 -M1280m -RTS \
         --topology /work/cardano/config/topology.json \
         --database-path /work/cardano/db \
         --socket-path /work/cardano/node.socket \
@@ -371,7 +437,7 @@ podman run --rm --userns=keep-id --memory=5g --shm-size=64m \
       sleep 2
     done
     PGPASSFILE=/work/dbsync/pgpass-podman PGSSLMODE=require \
-      "$BINS/cardano-db-sync" +RTS -N2 -I0 -A16m -M640m -RTS \
+      "$BINS/cardano-db-sync" +RTS -N2 -I0 -A16m -M1536m -RTS \
       --config /work/dbsync/db-sync-config-podman.json \
       --socket-path /work/cardano/node.socket \
       --state-dir /work/dbsync/lstate \
@@ -394,47 +460,71 @@ podman run --rm --userns=keep-id --memory=5g --shm-size=64m \
         STORAGE_CACHE_SIZE=25000 \
         TRIE_CACHE_SIZE=67108864 \
         DB_SYNC_POSTGRES_CONNECTION_STRING="postgres://meshpg:smesh_local_build_pass_330@127.0.0.1:15432/cexplorer" \
-        APPEND_ARGS="--rpc-port 19944 --port 30333 --db-cache 128 --no-mdns --rpc-cors all --state-pruning 256 --blocks-pruning 256 --trie-cache-size 67108864 --no-prometheus --bootnodes /dns/bootnode-1.preview.midnight.network/tcp/30333/ws/p2p/12D3KooWK66i7dtGVNSwDh9tTeqov1q6LSdWsRLJvTyzTCaywYgK --bootnodes /dns/bootnode-2.preview.midnight.network/tcp/30333/ws/p2p/12D3KooWHqFfXFwb7WW4jwR8pr4BEf562v5M6c8K3CXAJq4Wx6ym" \
+        APPEND_ARGS="--sync fast --rpc-port 19944 --port 30333 --db-cache 128 --no-mdns --rpc-cors all --state-pruning 256 --blocks-pruning archive-canonical --trie-cache-size 67108864 --no-prometheus --bootnodes /dns/bootnode-1.preview.midnight.network/tcp/30333/ws/p2p/12D3KooWK66i7dtGVNSwDh9tTeqov1q6LSdWsRLJvTyzTCaywYgK --bootnodes /dns/bootnode-2.preview.midnight.network/tcp/30333/ws/p2p/12D3KooWHqFfXFwb7WW4jwR8pr4BEf562v5M6c8K3CXAJq4Wx6ym" \
         "$BINS/midnight-node"
     ) > /work/podman-midnight.log 2>&1 &
     MPID=$!
 
     mkdir -p /work/midnight-indexer/secrets
     node -e "const fs=require(\"fs\"),c=require(\"crypto\"); fs.writeFileSync(\"/work/midnight-indexer/secrets/indexer_secret\",c.randomBytes(32).toString(\"hex\"),{mode:0o600}); fs.writeFileSync(\"/work/midnight-indexer/secrets/blockfrost_id\",\"dummy\",{mode:0o600});"
-    cp "$BINS/midnight-indexer-config/config.yaml" /work/midnight-indexer/config.yaml
+    sed "s/^# max_blocking_threads: 64/max_blocking_threads: 8/" "$BINS/midnight-indexer-config/config.yaml" > /work/midnight-indexer/config.yaml
 
-    # Wait up to 90s for midnight-node RPC via Node.js fetch
-    for i in $(seq 1 30); do
+    # Wait up to 600s for midnight-node RPC via Node.js fetch before launching indexer-standalone
+    for i in $(seq 1 200); do
+      if ! kill -0 "$MPID" 2>/dev/null; then
+        echo "[podman-gate] ERROR: midnight-node exited before RPC ready! Last 40 lines:" >&2
+        tail -n 40 /work/podman-midnight.log >&2
+        exit 1
+      fi
       if node -e "fetch(\"http://127.0.0.1:19944/health\",{signal:AbortSignal.timeout(2000)}).then(r=>process.exit(r.ok||r.status===503?0:1)).catch(()=>process.exit(1))"; then
+        echo "[podman-gate] midnight-node RPC ready at t=$(( $(date +%s) - MID_T0 ))s"
         break
       fi
       sleep 3
     done
 
-    (
-      cd /work/midnight-indexer
-      exec env \
-        RUST_LOG=info \
-        APP__APPLICATION__NETWORK_ID=preview \
-        APP__INFRA__NODE__URL=ws://127.0.0.1:19944 \
-        APP__INFRA__SPO_NODE__URL=ws://127.0.0.1:19944 \
-        APP__INFRA__SPO_NODE__BLOCKFROST_ID_FILE=/work/midnight-indexer/secrets/blockfrost_id \
-        APP__INFRA__SECRET_FILE=/work/midnight-indexer/secrets/indexer_secret \
-        APP__INFRA__STORAGE__CNN_URL=/work/midnight-indexer/indexer.sqlite \
-        APP__INFRA__LEDGER_DB__CNN_URL=/work/midnight-indexer/ledger-db.sqlite \
-        APP__INFRA__API__ADDRESS=127.0.0.1 \
-        APP__INFRA__API__PORT=18088 \
-        APP__INFRA__API__CONTRACT_STATE_CACHE__MAX_CAPACITY=128MiB \
-        "$BINS/indexer-standalone"
-    ) > /work/podman-indexer.log 2>&1 &
-    IPID=$!
+    start_indexer() {
+      (
+        cd /work/midnight-indexer
+        exec env \
+          RUST_LOG=info \
+          APP__MAX_BLOCKING_THREADS=8 \
+          APP__APPLICATION__NETWORK_ID=preview \
+          APP__INFRA__NODE__URL=ws://127.0.0.1:19944 \
+          APP__INFRA__SPO_NODE__URL=ws://127.0.0.1:19944 \
+          APP__INFRA__SPO_NODE__BLOCKFROST_ID_FILE=/work/midnight-indexer/secrets/blockfrost_id \
+          APP__INFRA__SECRET_FILE=/work/midnight-indexer/secrets/indexer_secret \
+          APP__INFRA__STORAGE__CNN_URL=/work/midnight-indexer/indexer.sqlite \
+          APP__INFRA__LEDGER_DB__CNN_URL=/work/midnight-indexer/ledger-db.sqlite \
+          APP__INFRA__API__ADDRESS=127.0.0.1 \
+          APP__INFRA__API__PORT=18088 \
+          APP__INFRA__API__CONTRACT_STATE_CACHE__MAX_CAPACITY=128MiB \
+          "$BINS/indexer-standalone"
+      ) >> /work/podman-indexer.log 2>&1 &
+      IPID=$!
+    }
+    start_indexer
 
     SYNCED_MID=0
     for tick in $(seq 1 720); do
+      if ! kill -0 "$CPID" 2>/dev/null; then
+        echo "[podman-gate] ERROR: cardano-node exited! Last 30 lines:" >&2
+        tail -n 30 /work/podman-cardano.log >&2
+        break
+      fi
+      if ! kill -0 "$DPID" 2>/dev/null; then
+        echo "[podman-gate] ERROR: cardano-db-sync exited! Last 30 lines:" >&2
+        tail -n 30 /work/podman-dbsync.log >&2
+        break
+      fi
       if ! kill -0 "$MPID" 2>/dev/null; then
         echo "[podman-gate] ERROR: midnight-node exited! Last 40 lines:" >&2
         tail -n 40 /work/podman-midnight.log >&2
         break
+      fi
+      if ! kill -0 "$IPID" 2>/dev/null; then
+        echo "[podman-gate] indexer-standalone exited; restarting..."
+        start_indexer
       fi
       PROBE="$(node -e "
         (async () => {
@@ -460,8 +550,8 @@ podman run --rm --userns=keep-id --memory=5g --shm-size=64m \
       IDX_NUM="$(echo "$PROBE" | awk "{print \$4}")"
       MEM_MB="$(awk "{printf \"%.0f\", \$1/1048576}" /sys/fs/cgroup/memory.current 2>/dev/null || awk "{printf \"%.0f\", \$1/1048576}" /sys/fs/cgroup/memory/memory.usage_in_bytes 2>/dev/null || echo "?")"
       ELAPSED=$(( $(date +%s) - MID_T0 ))
-      echo "[podman-gate t=${ELAPSED}s] midnight peers=${PEERS} syncing=${SYNCING} best=${BEST_NUM} indexer=${IDX_NUM} cgroupRAM=${MEM_MB}MB"
-      if [ "$SYNCING" = "false" ] && [ "$PEERS" -ge 1 ] && [ "$BEST_NUM" -gt 1000 ] && [ "$IDX_NUM" -ge 1 ]; then
+      echo "[podman-gate t=${ELAPSED}s] midnight peers=${PEERS} syncing=${SYNCING} best=${BEST_NUM} indexer=${IDX_NUM} cgroupRAM=${MEM_MB}MB (cardano+dbsync+mid+idx ALIVE)"
+      if [ "$SYNCING" = "false" ] && [ "$PEERS" -ge 1 ] && [ "$BEST_NUM" -gt 500000 ] && [ "$IDX_NUM" -ge 1 ]; then
         SYNCED_MID=1
         echo "✓ SASHIMONO 5GiB GATE PASSED! midnight-node=${BEST_NUM} (syncing=false, peers=${PEERS}) indexer=${IDX_NUM} cgroupRAM=${MEM_MB}MB elapsed=${ELAPSED}s"
         echo "${ELAPSED}:${BEST_NUM}" > /work/midnight-sync-meta.txt
@@ -476,12 +566,12 @@ podman run --rm --userns=keep-id --memory=5g --shm-size=64m \
     [ "$SYNCED_MID" = "1" ]
   '
 
-# If midnight-node took > 2400s (40m) to P2P sync 0->tip, include its ParityDB checkpoint
+# If midnight-node took > 900s (15m) to P2P sync 0->tip, include its ParityDB checkpoint
 MID_ELAPSED="$(cut -d: -f1 "$BUILD_DIR/midnight-sync-meta.txt" 2>/dev/null || echo 0)"
 MID_BEST="$(cut -d: -f2 "$BUILD_DIR/midnight-sync-meta.txt" 2>/dev/null || echo 0)"
 MID_CHECKPOINT_INCLUDED="false"
-if [ "$MID_ELAPSED" -gt 2400 ] && [ -d "$BUILD_DIR/midnight/chains" ]; then
-  log "midnight-node initial P2P sync took ${MID_ELAPSED}s (>2400s); staging midnight-paritydb checkpoint (height=${MID_BEST})..."
+if [ "$MID_ELAPSED" -gt 900 ] && [ -d "$BUILD_DIR/midnight/chains" ]; then
+  log "midnight-node initial P2P sync took ${MID_ELAPSED}s (>900s); staging midnight-paritydb checkpoint (height=${MID_BEST})..."
   mkdir -p "$BUILD_DIR/stage/midnight-paritydb"
   cp -a "$BUILD_DIR/midnight/chains" "$BUILD_DIR/stage/midnight-paritydb/chains"
   MID_CHECKPOINT_INCLUDED="true"

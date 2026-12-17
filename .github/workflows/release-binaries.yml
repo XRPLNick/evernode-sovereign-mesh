@@ -99,6 +99,7 @@ jobs:
           STAGE="/tmp/smesh-phase1-midnight-${TAG}"
           rm -rf "$STAGE" && mkdir -p "$STAGE/midnight-res" "$STAGE/midnight-indexer-config"
           docker run --rm --user 0:0 --entrypoint /bin/bash \
+            -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
             -v "$STAGE:/out" \
             -v "$PWD/scripts/package-portable-elf.sh:/pkg.sh:ro" \
             docker.io/midnightntwrk/midnight-node:2.1.300 -c '
@@ -107,8 +108,10 @@ jobs:
               mkdir -p /out/midnight-res
               cp -r /res /out/midnight-res/res
               chmod -R a+rX /out/midnight-res
+              chown -R "${HOST_UID}:${HOST_GID}" /out
             '
           docker run --rm --user 0:0 --entrypoint /bin/bash \
+            -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
             -v "$STAGE:/out" \
             -v "$PWD/scripts/package-portable-elf.sh:/pkg.sh:ro" \
             docker.io/midnightntwrk/indexer-standalone:4.4.200 -c '
@@ -117,7 +120,26 @@ jobs:
               mkdir -p /out/midnight-indexer-config
               cp -L /opt/indexer-standalone/config.yaml /out/midnight-indexer-config/config.yaml
               chmod -R a+rX /out/midnight-indexer-config
+              chown -R "${HOST_UID}:${HOST_GID}" /out
             '
+          # Cap Tokio blocking thread stacks for 5 GiB Sashimono containers & ensure fast+archive-canonical sync in midnight-node wrapper
+          sed -i 's/^# max_blocking_threads: 64/max_blocking_threads: 8/' "$STAGE/midnight-indexer-config/config.yaml"
+          if [ -f "$STAGE/midnight-node.elf" ]; then
+            printf '%s\n' \
+              '#!/bin/sh' \
+              'DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"' \
+              'if [ -n "${APPEND_ARGS:-}" ]; then' \
+              '  case " $APPEND_ARGS " in' \
+              '    *" --sync "*) ;;' \
+              '    *) APPEND_ARGS="--sync fast $APPEND_ARGS" ;;' \
+              '  esac' \
+              '  APPEND_ARGS="$(printf "%s" "$APPEND_ARGS" | sed "s/--blocks-pruning 256/--blocks-pruning archive-canonical/g")"' \
+              '  export APPEND_ARGS' \
+              'fi' \
+              'exec "$DIR/midnight-node-libs/ld-linux-x86-64.so.2" --library-path "$DIR/midnight-node-libs" "$DIR/midnight-node.elf" "$@"' \
+              > "$STAGE/midnight-node"
+            chmod 0755 "$STAGE/midnight-node"
+          fi
           ARCHIVE="sovereign-mesh-phase1-midnight-linux-amd64-${TAG}.tar.gz"
           tar -czf "${ARCHIVE}" -C "$STAGE" .
           sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
@@ -251,6 +273,14 @@ jobs:
                 '#!/bin/sh' \
                 'DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"' \
                 'export PATH="$DIR:$PATH"' \
+                'for arg in "$@"; do' \
+                '  shift' \
+                '  if [ "$arg" = "-M640m" ]; then' \
+                '    set -- "$@" "-M1536m"' \
+                '  else' \
+                '    set -- "$@" "$arg"' \
+                '  fi' \
+                'done' \
                 "exec \"\$DIR/${dtool}.elf\" \"\$@\"" \
                 > "$STAGE/${dtool}"
               chmod 0755 "$STAGE/${dtool}" "$STAGE/${dtool}.elf"

@@ -884,12 +884,14 @@ export function buildMidnightNodeSpec({
   ];
   if (effectivePreset !== "dev") {
     appendArgs.push(
+      "--sync",
+      "fast",
       "--rpc-cors",
       "all",
       "--state-pruning",
       "256",
       "--blocks-pruning",
-      "256",
+      "archive-canonical",
       "--trie-cache-size",
       "67108864",
       "--no-prometheus"
@@ -1009,6 +1011,7 @@ export function buildMidnightIndexerSpec({
       APP__INFRA__API__ADDRESS: "127.0.0.1",
       APP__INFRA__API__PORT: String(apiPort),
       APP__INFRA__API__CONTRACT_STATE_CACHE__MAX_CAPACITY: "128MiB",
+      APP__MAX_BLOCKING_THREADS: "8",
     },
     nicePriority: 10,
   };
@@ -1202,6 +1205,7 @@ export function buildCardanoRelaySpec({
   port = 3001,
   configPath = null,
   topologyPath = null,
+  rtsMaxHeap = "",
 } = {}) {
   const netCfg = getCardanoNetworkConfig(network);
   const dbDir = path.join(dataDir, "db");
@@ -1248,7 +1252,7 @@ export function buildCardanoRelaySpec({
     cfg,
   ];
   if (netCfg.network !== "mainnet") {
-    args.push("+RTS", "-N2", "-M1792m", "-RTS");
+    args.push("+RTS", "-N2", `-M${rtsMaxHeap || "1792m"}`, "-RTS");
   }
   return {
     cmd: binPath,
@@ -1925,7 +1929,7 @@ export function buildCardanoDbSyncSpec({
   dbPass,
   dbName = "cexplorer",
   network = "preview",
-  rtsMaxHeap = "640m",
+  rtsMaxHeap = "1536m",
   rtsCores = 2,
 } = {}) {
   fs.mkdirSync(dbsyncDir, { recursive: true });
