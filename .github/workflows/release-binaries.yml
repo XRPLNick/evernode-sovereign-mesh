@@ -151,8 +151,17 @@ jobs:
             '
           for net in preview preprod mainnet; do
             mkdir -p "$STAGE/cardano-configs/${net}"
-            for f in config.json topology.json byron-genesis.json shelley-genesis.json alonzo-genesis.json conway-genesis.json checkpoints.json peer-snapshot.json; do
+            for f in config.json topology.json byron-genesis.json shelley-genesis.json alonzo-genesis.json conway-genesis.json; do
               curl -fsSL "https://book.play.dev.cardano.org/environments/${net}/${f}" -o "$STAGE/cardano-configs/${net}/${f}"
+            done
+            for f in checkpoints.json peer-snapshot.json; do
+              if ! curl -fsSL "https://book.play.dev.cardano.org/environments/${net}/${f}" -o "$STAGE/cardano-configs/${net}/${f}"; then
+                rm -f "$STAGE/cardano-configs/${net}/${f}"
+                if [ "$net" = "preview" ]; then
+                  echo "ERROR: missing required preview file ${f}" >&2
+                  exit 1
+                fi
+              fi
             done
             node -e '
               const fs = require("fs");
