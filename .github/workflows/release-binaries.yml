@@ -172,6 +172,7 @@ jobs:
           rm -f /tmp/cardano-dbsync.tar.gz
           cp -r /tmp/dbsync-extract/schema/* "$STAGE/cardano-dbsync-schema/"
           docker run --rm --user 0:0 --entrypoint /bin/bash \
+            -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
             -v "$STAGE:/out" \
             -v "/tmp/dbsync-extract:/dbsync:ro" \
             -v "$PWD/scripts/package-portable-elf.sh:/pkg.sh:ro" \
@@ -184,11 +185,13 @@ jobs:
               EXTRA_LIB="$(find /dbsync -type d -name lib | head -n 1 || true)"
               /pkg.sh "$DBSYNC_BIN" /out cardano-db-sync cardano-dbsync-libs "$EXTRA_LIB"
               /pkg.sh "$DBTOOL_BIN" /out cardano-db-tool cardano-dbsync-libs "$EXTRA_LIB"
+              chown -R "${HOST_UID}:${HOST_GID}" /out
             '
           rm -rf /tmp/dbsync-extract
 
           # Build native Ubuntu 20.04 (GLIBC 2.31) portable PostgreSQL 16 + libnss_wrapper inside Evernode Sashimono image
           docker run --rm --user 0:0 --entrypoint /bin/bash \
+            -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
             -v "$STAGE:/out" \
             evernode/sashimono:hp.latest-ubt.20.04-njs.20 -c '
               set -euo pipefail
@@ -230,18 +233,23 @@ jobs:
                 fi
               done
               chmod -R a+rX /out/postgres-16
+              chown -R "${HOST_UID}:${HOST_GID}" /out/postgres-16
             '
 
-          # Wrap postgres binary in-place so initdb & pg_ctl automatically inject dynamic_library_path
+          # Wrap postgres binary in-place so initdb (--single) & pg_ctl automatically inject dynamic_library_path
           mv "$STAGE/postgres-16/bin/postgres" "$STAGE/postgres-16/bin/postgres.real"
           printf '%s\n' \
             '#!/bin/sh' \
             'BDIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"' \
-            'for arg in "$@"; do' \
-            '  case "$arg" in' \
-            '    -V|--version|--help|--describe-config|-C) exec "$BDIR/postgres.real" "$@" ;;' \
-            '  esac' \
-            'done' \
+            'case "${1:-}" in' \
+            '  -V|--version|--help|--describe-config|-C|--boot|--check|--fork*)' \
+            '    exec "$BDIR/postgres.real" "$@"' \
+            '    ;;' \
+            '  --single)' \
+            '    shift' \
+            '    exec "$BDIR/postgres.real" --single -c "dynamic_library_path=$BDIR/../lib:\$libdir" "$@"' \
+            '    ;;' \
+            'esac' \
             'exec "$BDIR/postgres.real" -c "dynamic_library_path=$BDIR/../lib:\$libdir" "$@"' \
             > "$STAGE/postgres-16/bin/postgres"
           chmod 0755 "$STAGE/postgres-16/bin/postgres"
