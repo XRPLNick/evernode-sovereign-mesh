@@ -24,6 +24,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { canonicalJson, signWithHpKey } from "../container/crypto-primitives.mjs";
+import { PHASE1_DAEMON_PACKS } from "../container/bootstrap-bundle-daemon.mjs";
 import { DEFAULT_DBSYNC_PREVIEW_MANIFEST_URL } from "../container/daemons.mjs";
 import {
   collectAndBroadcastCertificateSettlements,
@@ -198,7 +199,7 @@ function createLeaseGuardian({ enabled, walletFile, clusterPath, cluster, maxExt
   }
   const evernode = require(path.join(REPO_ROOT, "cli/node_modules/evernode-js-client/index.js"));
   const CHECK_INTERVAL_MS = 15 * 60 * 1000;
-  let lastCheckMs = Date.now() - (CHECK_INTERVAL_MS - 60_000);
+  let lastCheckMs = 0;
   let cumulativeEvrSpent = 0;
   const extensions = [];
 
@@ -206,13 +207,20 @@ function createLeaseGuardian({ enabled, walletFile, clusterPath, cluster, maxExt
     const now = Date.now();
     if (!force && now - lastCheckMs < CHECK_INTERVAL_MS) return;
     lastCheckMs = now;
-    const tenant = new evernode.TenantClient(tenantAddress, tenantSecret);
+    let xrplApi = null;
+    let tenant = null;
     try {
+      await evernode.Defaults.useNetwork("mainnet");
+      xrplApi = new evernode.XrplApi();
+      evernode.Defaults.set({ xrplApi });
+      await xrplApi.connect();
+      tenant = new evernode.TenantClient(tenantAddress, tenantSecret);
       await tenant.connect();
       const curMoment = Number(await tenant.getMoment());
       if (!Number.isFinite(curMoment) || curMoment <= 0) return;
 
       let changed = false;
+      let minRemaining = Infinity;
       for (const n of cluster.nodes || []) {
         const uriId = String(n.uriTokenId || "");
         if (!uriId || PROTECTED_URITOKEN_IDS.has(uriId.toUpperCase())) {
@@ -220,6 +228,7 @@ function createLeaseGuardian({ enabled, walletFile, clusterPath, cluster, maxExt
         }
         const exp = Number(n.expiryMoment || 0);
         const remaining = exp > 0 ? exp - curMoment : 0;
+        if (remaining < minRemaining) minRemaining = remaining;
         if (remaining >= 4) continue;
 
         const extraMoments = 6;
@@ -251,13 +260,20 @@ function createLeaseGuardian({ enabled, walletFile, clusterPath, cluster, maxExt
           `  [lease-guardian] ✓ Extended ${n.domain} to moment ${n.expiryMoment} (cumulative extension spend=${cumulativeEvrSpent.toFixed(6)}/${maxExtendEvr} EVR)`
         );
       }
+      if (!changed) {
+        console.log(
+          `  [lease-guardian] ✓ Lease check OK (curMoment=${curMoment}, minRemaining=${minRemaining}m, extensionSpend=${cumulativeEvrSpent.toFixed(6)}/${maxExtendEvr} EVR)`
+        );
+      }
       if (changed && clusterPath) {
         fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2), { mode: 0o600 });
       }
     } catch (err) {
-      console.warn(`  [lease-guardian] Non-fatal check warning: ${err?.message || String(err)}`);
+      const errMsg = err?.message || (typeof err === "object" ? JSON.stringify(err) : String(err));
+      console.warn(`  [lease-guardian] Non-fatal check warning: ${errMsg}`);
     } finally {
-      await tenant.disconnect().catch(() => {});
+      if (tenant) await tenant.disconnect().catch(() => {});
+      if (xrplApi) await xrplApi.disconnect().catch(() => {});
     }
   }
 
@@ -414,6 +430,7 @@ async function reconfigureLiveCohort(
         deploymentMode: cluster.deploymentMode || "public",
         meshConfig: cohortMesh,
         appBundleSource,
+        phase1Packs: PHASE1_DAEMON_PACKS,
         unl: cluster.unl || [],
         knownPeers,
         peerHttpUrls,
@@ -2112,6 +2129,8 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error(`\n[FATAL] Phase 1 Mainnet validation failed: ${err.stack || err.message}`);
+  console.error(
+    `\n[FATAL] Phase 1 Mainnet validation failed: ${err?.stack || err?.message || JSON.stringify(err)}`
+  );
   process.exit(1);
 });
