@@ -879,21 +879,19 @@ export function buildMidnightNodeSpec({
     "--port",
     String(p2pPort),
     "--db-cache",
-    "128",
+    "32",
     "--no-mdns",
   ];
   if (effectivePreset !== "dev") {
     appendArgs.push(
-      "--sync",
-      "fast",
       "--rpc-cors",
       "all",
       "--state-pruning",
-      "256",
+      "archive-canonical",
       "--blocks-pruning",
       "archive-canonical",
       "--trie-cache-size",
-      "67108864",
+      "8388608",
       "--no-prometheus"
     );
   }
@@ -917,8 +915,8 @@ export function buildMidnightNodeSpec({
     LANDLOCK: "false",
     SHOW_CONFIG: "false",
     SHOW_SECRETS: "false",
-    STORAGE_CACHE_SIZE: "25000",
-    TRIE_CACHE_SIZE: "67108864",
+    STORAGE_CACHE_SIZE: "2000",
+    TRIE_CACHE_SIZE: "8388608",
     APPEND_ARGS: appendArgs.join(" "),
   };
   if (effectivePreset === "preview") {
@@ -1008,9 +1006,10 @@ export function buildMidnightIndexerSpec({
       APP__INFRA__SECRET_FILE: secretPath,
       APP__INFRA__STORAGE__CNN_URL: path.join(dataDir, "indexer.sqlite"),
       APP__INFRA__LEDGER_DB__CNN_URL: path.join(dataDir, "ledger-db.sqlite"),
+      APP__INFRA__LEDGER_DB__CACHE_MAX_NODES: "5000",
       APP__INFRA__API__ADDRESS: "127.0.0.1",
       APP__INFRA__API__PORT: String(apiPort),
-      APP__INFRA__API__CONTRACT_STATE_CACHE__MAX_CAPACITY: "128MiB",
+      APP__INFRA__API__CONTRACT_STATE_CACHE__MAX_CAPACITY: "16MiB",
       APP__MAX_BLOCKING_THREADS: "8",
     },
     nicePriority: 10,
@@ -1252,7 +1251,7 @@ export function buildCardanoRelaySpec({
     cfg,
   ];
   if (netCfg.network !== "mainnet") {
-    args.push("+RTS", "-N2", `-M${rtsMaxHeap || "1792m"}`, "-RTS");
+    args.push("+RTS", "-N2", "-c", "-F1.1", "-I2", "-A4m", `-M${rtsMaxHeap || "1536m"}`, "-RTS");
   }
   return {
     cmd: binPath,
@@ -1601,10 +1600,10 @@ ssl_cert_file = '${certPath}'
 ssl_key_file = '${keyPath}'
 dynamic_shared_memory_type = mmap
 max_parallel_workers_per_gather = ${fastBuild ? 4 : 0}
-shared_buffers = ${fastBuild ? "4GB" : "256MB"}
-work_mem = ${fastBuild ? "128MB" : "16MB"}
-maintenance_work_mem = ${fastBuild ? "2GB" : "128MB"}
-max_wal_size = ${fastBuild ? "8GB" : "1GB"}
+shared_buffers = ${fastBuild ? "4GB" : "128MB"}
+work_mem = ${fastBuild ? "128MB" : "8MB"}
+maintenance_work_mem = ${fastBuild ? "2GB" : "64MB"}
+max_wal_size = ${fastBuild ? "8GB" : "512MB"}
 checkpoint_timeout = ${fastBuild ? "30min" : "10min"}
 fsync = ${fastBuild ? "off" : "on"}
 synchronous_commit = ${fastBuild ? "off" : "on"}
@@ -1868,11 +1867,16 @@ export async function bootstrapCardanoDbSyncSnapshot({
       fs.renameSync(srcLstate, dstLstate);
     }
 
-    // Place optional pre-tip Midnight ParityDB checkpoint (leaves final blocks for live P2P + local db-sync verification)
+    // Place optional pre-tip Midnight ParityDB checkpoint via zero-copy rename (avoids doubling 61 GiB on disk)
     const srcMidnight = path.join(extractDir, "midnight-paritydb");
     if (midnightDataDir && fs.existsSync(srcMidnight) && !fs.existsSync(path.join(midnightDataDir, "chains"))) {
       fs.mkdirSync(midnightDataDir, { recursive: true });
-      fs.cpSync(srcMidnight, midnightDataDir, { recursive: true });
+      for (const entry of fs.readdirSync(srcMidnight)) {
+        const srcEntry = path.join(srcMidnight, entry);
+        const dstEntry = path.join(midnightDataDir, entry);
+        fs.rmSync(dstEntry, { recursive: true, force: true });
+        fs.renameSync(srcEntry, dstEntry);
+      }
       log("info", `Staged optional pre-tip Midnight ParityDB checkpoint into ${midnightDataDir}`);
     }
 
@@ -1986,10 +1990,13 @@ export function buildCardanoDbSyncSpec({
     args: [
       "+RTS",
       `-N${Math.max(1, Number(rtsCores || 2))}`,
-      "-I0",
-      "-A16m",
+      "-c",
+      "-F1.1",
+      "-I2",
+      "-A4m",
       `-M${rtsMaxHeap}`,
       "-RTS",
+      "--disable-cache",
       "--config",
       cfgPath,
       "--socket-path",

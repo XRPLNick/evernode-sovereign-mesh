@@ -1746,7 +1746,7 @@ async function runThreeStageMain(args, cluster, nodes) {
       timeoutSec: Math.max(7200, Math.floor(args.timeoutSec * 0.25)),
       benchRounds: args.benchRounds,
       strictZeroCompromise: true,
-      pruneDisabledDaemons: ["stellar"],
+      pruneDisabledDaemons: ["bitcoin", "stellar", "xahau"],
       dbsyncManifestUrl: args.dbsyncManifestUrl,
       leaseGuardian,
     })

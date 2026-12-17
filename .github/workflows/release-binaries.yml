@@ -122,23 +122,131 @@ jobs:
               chmod -R a+rX /out/midnight-indexer-config
               chown -R "${HOST_UID}:${HOST_GID}" /out
             '
-          # Cap Tokio blocking thread stacks for 5 GiB Sashimono containers & ensure fast+archive-canonical sync in midnight-node wrapper
+          # Cap Tokio blocking thread stacks & steady-state caches for 5 GiB Sashimono containers,
+          # stream zero-temp-disk archive-canonical Midnight snapshot, and keep indexer-standalone waiting for local RPC
           sed -i 's/^# max_blocking_threads: 64/max_blocking_threads: 8/' "$STAGE/midnight-indexer-config/config.yaml"
+          sed -i 's/cache_max_nodes: 100000/cache_max_nodes: 5000/' "$STAGE/midnight-indexer-config/config.yaml"
+          sed -i 's/max_capacity: "512MiB"/max_capacity: "16MiB"/' "$STAGE/midnight-indexer-config/config.yaml"
           if [ -f "$STAGE/midnight-node.elf" ]; then
-            printf '%s\n' \
-              '#!/bin/sh' \
-              'DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"' \
-              'if [ -n "${APPEND_ARGS:-}" ]; then' \
-              '  case " $APPEND_ARGS " in' \
-              '    *" --sync "*) ;;' \
-              '    *) APPEND_ARGS="--sync fast $APPEND_ARGS" ;;' \
-              '  esac' \
-              '  APPEND_ARGS="$(printf "%s" "$APPEND_ARGS" | sed "s/--blocks-pruning 256/--blocks-pruning archive-canonical/g")"' \
-              '  export APPEND_ARGS' \
-              'fi' \
-              'exec "$DIR/midnight-node-libs/ld-linux-x86-64.so.2" --library-path "$DIR/midnight-node-libs" "$DIR/midnight-node.elf" "$@"' \
-              > "$STAGE/midnight-node"
+            cat > "$STAGE/midnight-node" <<'EOF'
+          #!/bin/sh
+          set -e
+          DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+          case "${1:-}" in
+            --version|--help|-h|-V)
+              exec "$DIR/midnight-node-libs/ld-linux-x86-64.so.2" --library-path "$DIR/midnight-node-libs" "$DIR/midnight-node.elf" "$@"
+              ;;
+          esac
+
+          if [ "${CFG_PRESET:-}" = "preview" ] && [ -n "${BASE_PATH:-}" ] && [ ! -d "${BASE_PATH}/chains" ] && [ "${SMESH_SKIP_MIDNIGHT_SNAPSHOT:-0}" != "1" ]; then
+            MANIFEST_URL="${MIDNIGHT_SNAPSHOT_MANIFEST_URL:-https://github.com/XRPLNick/evernode-sovereign-mesh/releases/download/v3.3.0/sovereign-mesh-midnight-preview-v3.3.0-manifest.json}"
+            node -e '
+              const fs = require("fs"), crypto = require("crypto"), path = require("path"), { spawn } = require("child_process");
+              const manifestUrl = process.argv[1];
+              const basePath = process.argv[2];
+              (async () => {
+                fs.mkdirSync(basePath, { recursive: true });
+                const mr = await fetch(manifestUrl, { signal: AbortSignal.timeout(30000) });
+                if (!mr.ok) throw new Error(`Manifest fetch HTTP ${mr.status}: ${manifestUrl}`);
+                const manifest = await mr.json();
+                const parts = Array.isArray(manifest?.parts) ? manifest.parts : [];
+                if (!parts.length) throw new Error("Midnight snapshot manifest has no parts");
+                for (let attempt = 1; attempt <= 2; attempt++) {
+                  fs.rmSync(path.join(basePath, "chains"), { recursive: true, force: true });
+                  fs.rmSync(path.join(basePath, "ledger_storage"), { recursive: true, force: true });
+                  const tar = spawn("tar", ["-xzf", "-", "-C", basePath], { stdio: ["pipe", "inherit", "inherit"] });
+                  const tarDone = new Promise((res, rej) => {
+                    tar.on("error", rej);
+                    tar.on("close", (c) => (c === 0 ? res() : rej(new Error(`tar exited ${c}`))));
+                  });
+                  try {
+                    for (let i = 0; i < parts.length; i++) {
+                      const p = parts[i];
+                      console.error(`[midnight-snapshot] Streaming part ${i + 1}/${parts.length} (${p.filename}) directly into ${basePath}...`);
+                      const res = await fetch(p.url, { signal: AbortSignal.timeout(1800000) });
+                      if (!res.ok || !res.body) throw new Error(`Part ${p.filename} HTTP ${res.status}`);
+                      const hash = crypto.createHash("sha256");
+                      for await (const chunk of res.body) {
+                        hash.update(chunk);
+                        if (!tar.stdin.write(chunk)) await new Promise((r) => tar.stdin.once("drain", r));
+                      }
+                      const actual = hash.digest("hex");
+                      if (p.sha256 && actual !== String(p.sha256).toLowerCase()) {
+                        throw new Error(`SHA-256 mismatch on ${p.filename}: expected ${p.sha256}, got ${actual}`);
+                      }
+                      console.error(`[midnight-snapshot] ✓ Verified part ${i + 1}/${parts.length} sha256=${actual.slice(0, 12)}...`);
+                    }
+                    tar.stdin.end();
+                    await tarDone;
+                    fs.writeFileSync(path.join(basePath, ".midnight-snapshot-bootstrapped.json"), JSON.stringify({ bootstrappedAt: new Date().toISOString(), manifestUrl, parts: parts.length, midnightVerifiedBestBlock: manifest.midnightVerifiedBestBlock || 0 }, null, 2));
+                    console.error(`[midnight-snapshot] ✓ Zero-temp-disk stream restore complete (${parts.length} parts, best=#${manifest.midnightVerifiedBestBlock || 0})`);
+                    return;
+                  } catch (err) {
+                    try { tar.kill("SIGKILL"); } catch {}
+                    fs.rmSync(path.join(basePath, "chains"), { recursive: true, force: true });
+                    fs.rmSync(path.join(basePath, "ledger_storage"), { recursive: true, force: true });
+                    console.error(`[midnight-snapshot] Attempt ${attempt}/2 failed: ${err.message}`);
+                    if (attempt >= 2) throw err;
+                    await new Promise((r) => setTimeout(r, 5000));
+                  }
+                }
+              })().catch((e) => { console.error(e); process.exit(1); });
+            ' "$MANIFEST_URL" "$BASE_PATH"
+          fi
+
+          if [ -n "${APPEND_ARGS:-}" ]; then
+            APPEND_ARGS="$(printf "%s" "$APPEND_ARGS" | sed 's/--state-pruning 256/--state-pruning archive-canonical/g; s/--blocks-pruning 256/--blocks-pruning archive-canonical/g')"
+            if [ "${SMESH_MIDNIGHT_FASTBUILD:-0}" != "1" ]; then
+              APPEND_ARGS="$(printf "%s" "$APPEND_ARGS" | sed 's/--db-cache 128/--db-cache 32/g; s/--trie-cache-size 67108864/--trie-cache-size 8388608/g')"
+              if [ -d "${BASE_PATH:-}/chains" ]; then
+                APPEND_ARGS="$(printf "%s" "$APPEND_ARGS" | sed 's/--sync fast//g')"
+              fi
+            fi
+            export APPEND_ARGS
+          fi
+          if [ "${SMESH_MIDNIGHT_FASTBUILD:-0}" != "1" ]; then
+            export STORAGE_CACHE_SIZE="${SMESH_MIDNIGHT_STORAGE_CACHE:-2000}"
+            export TRIE_CACHE_SIZE="${SMESH_MIDNIGHT_TRIE_CACHE:-8388608}"
+          fi
+          exec "$DIR/midnight-node-libs/ld-linux-x86-64.so.2" --library-path "$DIR/midnight-node-libs" "$DIR/midnight-node.elf" "$@"
+          EOF
             chmod 0755 "$STAGE/midnight-node"
+          fi
+          if [ -f "$STAGE/indexer-standalone.elf" ]; then
+            cat > "$STAGE/indexer-standalone" <<'EOF'
+          #!/bin/sh
+          set -e
+          DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+          if [ "$#" -eq 0 ]; then
+            case "${APP__INFRA__NODE__URL:-}" in
+              ws://127.0.0.1:*|ws://localhost:*)
+                NODE_PORT="$(printf "%s" "$APP__INFRA__NODE__URL" | sed -E 's|^ws://[^:]+:([0-9]+).*|\1|')"
+                if [ -n "$NODE_PORT" ]; then
+                  node -e '
+                    const port = process.argv[1];
+                    const deadline = Date.now() + 1800000;
+                    (async () => {
+                      while (Date.now() < deadline) {
+                        try {
+                          const r = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(2500) });
+                          if (r.ok || r.status === 503) process.exit(0);
+                        } catch {}
+                        await new Promise((r) => setTimeout(r, 3000));
+                      }
+                      console.error(`[indexer-wrapper] Timed out waiting for local midnight-node RPC on 127.0.0.1:${port}`);
+                      process.exit(1);
+                    })();
+                  ' "$NODE_PORT"
+                fi
+                ;;
+            esac
+            export APP__MAX_BLOCKING_THREADS="${SMESH_IDX_THREADS:-8}"
+            export APP__INFRA__LEDGER_DB__CACHE_MAX_NODES="${SMESH_IDX_CACHE_NODES:-5000}"
+            export APP__INFRA__API__CONTRACT_STATE_CACHE__MAX_CAPACITY="${SMESH_IDX_CONTRACT_CACHE:-16MiB}"
+          fi
+          exec "$DIR/midnight-indexer-libs/ld-linux-x86-64.so.2" --library-path "$DIR/midnight-indexer-libs" "$DIR/indexer-standalone.elf" "$@"
+          EOF
+            chmod 0755 "$STAGE/indexer-standalone"
           fi
           ARCHIVE="sovereign-mesh-phase1-midnight-linux-amd64-${TAG}.tar.gz"
           tar -czf "${ARCHIVE}" -C "$STAGE" .
@@ -232,6 +340,32 @@ jobs:
             ' "$STAGE/cardano-configs/${net}/config.json"
           done
           rm -rf /tmp/cardano-extract
+          if [ ! -f "$STAGE/cardano-node.elf" ]; then
+            mv "$STAGE/cardano-node" "$STAGE/cardano-node.elf"
+          fi
+          cat > "$STAGE/cardano-node" <<'EOF'
+          #!/bin/sh
+          DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+          HAS_COMPACT=0
+          for a in "$@"; do
+            [ "$a" = "-c" ] && HAS_COMPACT=1
+          done
+          if [ "$HAS_COMPACT" -eq 0 ]; then
+            for arg in "$@"; do
+              shift
+              case "$arg" in
+                -M1536m|-M1792m) set -- "$@" "-c" "-F1.1" "-I2" "-A4m" "-M1536m" ;;
+                -I0|-A16m) ;;
+                *) set -- "$@" "$arg" ;;
+              esac
+            done
+          fi
+          if [ -x "$DIR/cardano-libs/ld-linux-x86-64.so.2" ]; then
+            exec "$DIR/cardano-libs/ld-linux-x86-64.so.2" --library-path "$DIR/cardano-libs" "$DIR/cardano-node.elf" "$@"
+          fi
+          exec "$DIR/cardano-node.elf" "$@"
+          EOF
+          chmod 0755 "$STAGE/cardano-node" "$STAGE/cardano-node.elf"
           ARCHIVE="sovereign-mesh-phase1-cardano-node-linux-amd64-${TAG}.tar.gz"
           tar -czf "${ARCHIVE}" -C "$STAGE" .
           sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
@@ -269,23 +403,49 @@ jobs:
           for dtool in cardano-db-sync cardano-db-tool; do
             if [ ! -f "$STAGE/${dtool}.elf" ]; then
               mv "$STAGE/${dtool}" "$STAGE/${dtool}.elf"
-              printf '%s\n' \
-                '#!/bin/sh' \
-                'DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"' \
-                'export PATH="$DIR:$PATH"' \
-                'for arg in "$@"; do' \
-                '  shift' \
-                '  if [ "$arg" = "-M640m" ]; then' \
-                '    set -- "$@" "-M1536m"' \
-                '  else' \
-                '    set -- "$@" "$arg"' \
-                '  fi' \
-                'done' \
-                "exec \"\$DIR/${dtool}.elf\" \"\$@\"" \
-                > "$STAGE/${dtool}"
-              chmod 0755 "$STAGE/${dtool}" "$STAGE/${dtool}.elf"
             fi
           done
+          cat > "$STAGE/cardano-db-sync" <<'EOF'
+          #!/bin/sh
+          DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+          export PATH="$DIR:$PATH"
+          HAS_COMPACT=0
+          HAS_DISCACHE=0
+          IS_RUN=0
+          for a in "$@"; do
+            [ "$a" = "-c" ] && HAS_COMPACT=1
+            [ "$a" = "--disable-cache" ] && HAS_DISCACHE=1
+            [ "$a" = "--config" ] && IS_RUN=1
+          done
+          if [ "$HAS_COMPACT" -eq 0 ]; then
+            for arg in "$@"; do
+              shift
+              case "$arg" in
+                -I0) set -- "$@" "-I2" ;;
+                -A16m) set -- "$@" "-A4m" ;;
+                -M640m|-M1536m) set -- "$@" "-c" "-F1.1" "-M1536m" ;;
+                *) set -- "$@" "$arg" ;;
+              esac
+            done
+          fi
+          if [ "$IS_RUN" -eq 1 ] && [ "$HAS_DISCACHE" -eq 0 ] && [ "${SMESH_DBSYNC_ENABLE_CACHE:-0}" != "1" ]; then
+            set -- "$@" "--disable-cache"
+          fi
+          if [ -x "$DIR/cardano-dbsync-libs/ld-linux-x86-64.so.2" ]; then
+            exec "$DIR/cardano-dbsync-libs/ld-linux-x86-64.so.2" --library-path "$DIR/cardano-dbsync-libs" "$DIR/cardano-db-sync.elf" "$@"
+          fi
+          exec "$DIR/cardano-db-sync.elf" "$@"
+          EOF
+          cat > "$STAGE/cardano-db-tool" <<'EOF'
+          #!/bin/sh
+          DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+          export PATH="$DIR:$PATH"
+          if [ -x "$DIR/cardano-dbsync-libs/ld-linux-x86-64.so.2" ]; then
+            exec "$DIR/cardano-dbsync-libs/ld-linux-x86-64.so.2" --library-path "$DIR/cardano-dbsync-libs" "$DIR/cardano-db-tool.elf" "$@"
+          fi
+          exec "$DIR/cardano-db-tool.elf" "$@"
+          EOF
+          chmod 0755 "$STAGE/cardano-db-sync" "$STAGE/cardano-db-sync.elf" "$STAGE/cardano-db-tool" "$STAGE/cardano-db-tool.elf"
 
           # Build natively relocatable PostgreSQL 16.16 (Ubuntu 20.04 GLIBC 2.31, bundled tzdata) + libnss_wrapper inside Evernode Sashimono image
           docker run --rm --user 0:0 --entrypoint /bin/bash \
@@ -314,8 +474,8 @@ jobs:
               chown -R "${HOST_UID}:${HOST_GID}" /out/postgres-16
             '
 
-          # Top-level portable wrappers with unmapped-UID libnss_wrapper fallback
-          for tool in postgres initdb pg_ctl psql pg_isready pg_dump pg_restore; do
+          # Top-level portable wrappers with unmapped-UID libnss_wrapper fallback (plus 128MB/512MB container tuning in pg_ctl)
+          for tool in postgres initdb psql pg_isready pg_dump pg_restore; do
             printf '%s\n' \
               '#!/bin/sh' \
               'DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"' \
@@ -331,6 +491,33 @@ jobs:
               > "$STAGE/$tool"
             chmod 0755 "$STAGE/$tool"
           done
+          cat > "$STAGE/pg_ctl" <<'EOF'
+          #!/bin/sh
+          DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+          export LD_LIBRARY_PATH="$DIR/postgres-16/syslibs:$DIR/postgres-16/lib:${LD_LIBRARY_PATH:-}"
+          if ! id -un >/dev/null 2>&1; then
+            PWFILE="/tmp/smesh-pg-passwd-$(id -u)"
+            printf "meshpg:x:%s:%s:meshpg:/tmp:/bin/sh\n" "$(id -u)" "$(id -g)" > "$PWFILE"
+            export NSS_WRAPPER_PASSWD="$PWFILE"
+            export NSS_WRAPPER_GROUP="/etc/group"
+            export LD_PRELOAD="$DIR/postgres-16/syslibs/libnss_wrapper.so${LD_PRELOAD:+:$LD_PRELOAD}"
+          fi
+          PGD="${PGDATA:-}"
+          PREV=""
+          IS_START=0
+          for a in "$@"; do
+            [ "$PREV" = "-D" ] && PGD="$a"
+            [ "$a" = "start" ] && IS_START=1
+            PREV="$a"
+          done
+          if [ "$IS_START" -eq 1 ] && [ -n "$PGD" ] && [ -f "$PGD/postgresql.conf" ]; then
+            if grep -q "shared_buffers = 256MB" "$PGD/postgresql.conf" 2>/dev/null; then
+              sed -i 's/shared_buffers = 256MB/shared_buffers = 128MB/g; s/work_mem = 16MB/work_mem = 8MB/g; s/maintenance_work_mem = 128MB/maintenance_work_mem = 64MB/g; s/max_wal_size = 1GB/max_wal_size = 512MB/g' "$PGD/postgresql.conf" || true
+            fi
+          fi
+          exec "$DIR/postgres-16/bin/pg_ctl" "$@"
+          EOF
+          chmod 0755 "$STAGE/pg_ctl"
           chmod -R a+rX "$STAGE/postgres-16" "$STAGE/cardano-dbsync-schema"
           ARCHIVE="sovereign-mesh-phase1-cardano-dbsync-linux-amd64-${TAG}.tar.gz"
           tar -czf "${ARCHIVE}" -C "$STAGE" .

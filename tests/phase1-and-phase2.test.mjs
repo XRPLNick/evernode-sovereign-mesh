@@ -181,6 +181,9 @@ test("Phase 1 & Phase 2 local daemon spec builders write bounded configs & verif
       network: "preview",
     });
     assert.ok(dbsync.args.includes("-M1536m"));
+    assert.ok(dbsync.args.includes("-c"));
+    assert.ok(dbsync.args.includes("-I2"));
+    assert.ok(dbsync.args.includes("--disable-cache"));
     assert.ok(fs.existsSync(dbsync.cfgPath));
     assert.ok(fs.existsSync(dbsync.pgpassPath));
     assert.equal(dbsync.env.PGSSLMODE, "require");
@@ -241,8 +244,9 @@ test("Phase 1 & Phase 2 local daemon spec builders write bounded configs & verif
       dbSyncPostgresUrl: "postgres://user:pass@127.0.0.1:5432/cexplorer",
     });
     assert.equal(midPreviewDb.env.CFG_PRESET, "preview");
-    assert.match(midPreviewDb.env.APPEND_ARGS, /--sync fast/);
-    assert.match(midPreviewDb.env.APPEND_ARGS, /--state-pruning 256/);
+    assert.equal(midPreviewDb.env.STORAGE_CACHE_SIZE, "2000");
+    assert.match(midPreviewDb.env.APPEND_ARGS, /--db-cache 32/);
+    assert.match(midPreviewDb.env.APPEND_ARGS, /--state-pruning archive-canonical/);
     assert.match(midPreviewDb.env.APPEND_ARGS, /--blocks-pruning archive-canonical/);
 
     const midPreviewSkip = buildMidnightNodeSpec({
@@ -260,7 +264,8 @@ test("Phase 1 & Phase 2 local daemon spec builders write bounded configs & verif
     });
     assert.equal(midIdx.env.APP__APPLICATION__NETWORK_ID, "preview");
     assert.equal(midIdx.env.APP__INFRA__API__PORT, "18088");
-    assert.equal(midIdx.env.APP__INFRA__API__CONTRACT_STATE_CACHE__MAX_CAPACITY, "128MiB");
+    assert.equal(midIdx.env.APP__INFRA__LEDGER_DB__CACHE_MAX_NODES, "5000");
+    assert.equal(midIdx.env.APP__INFRA__API__CONTRACT_STATE_CACHE__MAX_CAPACITY, "16MiB");
     assert.equal(midIdx.env.APP__MAX_BLOCKING_THREADS, "8");
     assert.ok(fs.existsSync(midIdx.secretPath));
     assert.ok(fs.existsSync(midIdx.blockfrostPath));
@@ -271,7 +276,9 @@ test("Phase 1 & Phase 2 local daemon spec builders write bounded configs & verif
       network: "preview",
     });
     assert.equal(cardanoSpec.network, "preview");
-    assert.ok(cardanoSpec.args.includes("-M1792m"));
+    assert.ok(cardanoSpec.args.includes("-M1536m"));
+    assert.ok(cardanoSpec.args.includes("-c"));
+    assert.ok(cardanoSpec.args.includes("-I2"));
     assert.deepEqual(getCardanoNetworkConfig("preview").cliNetworkArgs, ["--testnet-magic", "2"]);
     assert.deepEqual(getCardanoNetworkConfig("mainnet").cliNetworkArgs, ["--mainnet"]);
     assert.ok(CARDANO_ENV_FILES.includes("checkpoints.json"));

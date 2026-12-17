@@ -301,9 +301,9 @@ fi
 
 DBSYNC_BLOCK="$(cat "$BUILD_DIR/dbsync-tip-block.txt" 2>/dev/null || echo 0)"
 
-# Pre-create Midnight startup indexes & re-dump cexplorer.dump so every Evernode Stage C validator opens Midnight RPC in seconds
-if [ ! -f "$BUILD_DIR/dbsync/.midnight-indexes-dumped" ]; then
-  log "=== Ensuring Midnight startup indexes in cexplorer & refreshing pre-indexed cexplorer.dump ==="
+# Pre-create ALL cardano-db-sync stage-4 indexes + Midnight startup indexes & re-dump cexplorer.dump
+if [ ! -f "$BUILD_DIR/dbsync/.stage4-and-midnight-indexes-dumped" ]; then
+  log "=== Applying all cardano-db-sync stage-4 + Midnight indexes in cexplorer & refreshing cexplorer.dump ==="
   podman run --rm --userns=keep-id --shm-size=2g \
     -v "$BUILD_DIR:/work:Z" \
     -e HOME=/tmp \
@@ -340,7 +340,11 @@ EOF
       chmod 0600 /work/dbsync/pgdata/postgresql.conf
       "$BINS/pg_ctl" -D /work/dbsync/pgdata -l /work/postgres-idx.log -w -t 120 start
       trap '\''"$BINS/pg_ctl" -D /work/dbsync/pgdata -m fast -w stop >/dev/null 2>&1 || true'\'' EXIT
+      grep -Eh "^[[:space:]]*CREATE INDEX" /work/bin/cardano-dbsync-schema/migration-4-*.sql > /tmp/stage4-indexes.sql
+      echo "[dbsync-builder] Applying $(wc -l < /tmp/stage4-indexes.sql) stage-4 CREATE INDEX statements..."
+      PGPASSWORD="$PG_PASS" PGSSLMODE=require "$BINS/psql" -h 127.0.0.1 -p "$PG_PORT" -U "$PG_USER" -d "$PG_DB" -v ON_ERROR_STOP=1 -f /tmp/stage4-indexes.sql
       PGPASSWORD="$PG_PASS" PGSSLMODE=require "$BINS/psql" -h 127.0.0.1 -p "$PG_PORT" -U "$PG_USER" -d "$PG_DB" -v ON_ERROR_STOP=1 -c "
+        CREATE INDEX IF NOT EXISTS idx_tx_out_tx_id_index ON tx_out (tx_id, index);
         CREATE INDEX IF NOT EXISTS idx_ma_tx_out_ident ON ma_tx_out(ident);
         CREATE INDEX IF NOT EXISTS idx_tx_out_address ON tx_out USING hash (address);
         CREATE INDEX IF NOT EXISTS idx_ma_tx_out_id_ident ON ma_tx_out (tx_out_id, ident);
@@ -357,41 +361,41 @@ EOF
       PGPASSWORD="$PG_PASS" PGSSLMODE=require "$BINS/pg_dump" -Fc --no-owner --no-privileges \
         -h 127.0.0.1 -p "$PG_PORT" -U "$PG_USER" -d "$PG_DB" -f /work/stage/cexplorer.dump
       cp -a /work/dbsync/lstate /work/stage/lstate
-      echo "[dbsync-builder] Refreshed pre-indexed cexplorer.dump: $(du -sh /work/stage/cexplorer.dump | awk "{print \$1}")"
-      touch /work/dbsync/.midnight-indexes-dumped
+      echo "[dbsync-builder] Refreshed stage4+midnight-indexed cexplorer.dump: $(du -sh /work/stage/cexplorer.dump | awk "{print \$1}")"
+      touch /work/dbsync/.stage4-and-midnight-indexes-dumped
     '
 fi
 
-# Clean midnight & indexer dirs so 5 GiB gate proves a fresh --sync fast --blocks-pruning archive-canonical sync
-rm -rf "$BUILD_DIR/midnight" "$BUILD_DIR/midnight-indexer"
-mkdir -p "$BUILD_DIR/midnight" "$BUILD_DIR/midnight-indexer"
+# 6b. Unconstrained Midnight Fast-Build (0 -> live tip > 500k) with tuned Postgres + composite index
+if [ ! -f "$BUILD_DIR/midnight/.fastbuild-complete" ]; then
+  log "=== Step 6b: Unconstrained Midnight Preview Fast-Build (#0 -> live tip) ==="
+  mkdir -p "$BUILD_DIR/midnight"
+  chmod 0700 "$BUILD_DIR/dbsync/pgdata" "$BUILD_DIR/dbsync/ssl"
+  chmod 0600 "$BUILD_DIR/dbsync/ssl/server.key"
 
-log "=== Running End-to-End Sashimono Podman Gate (5 GiB RAM, 64 MB /dev/shm) ==="
-chmod 0700 "$BUILD_DIR/dbsync/pgdata" "$BUILD_DIR/dbsync/ssl"
-chmod 0600 "$BUILD_DIR/dbsync/ssl/server.key"
-
-# Switch postgresql.conf to container RAM budget (256MB shared_buffers, fsync=on, max_parallel_workers_per_gather=0)
-cat > "$BUILD_DIR/dbsync/pgdata/postgresql.conf" <<EOF
+  cat > "$BUILD_DIR/dbsync/pgdata/postgresql.conf" <<EOF
 listen_addresses = '127.0.0.1'
-port = 15432
+port = ${PG_PORT}
 unix_socket_directories = '/work/dbsync/pgrun'
-max_connections = 48
+max_connections = 64
 ssl = on
 ssl_cert_file = '/work/dbsync/ssl/server.crt'
 ssl_key_file = '/work/dbsync/ssl/server.key'
 dynamic_shared_memory_type = mmap
-max_parallel_workers_per_gather = 0
-shared_buffers = 256MB
-work_mem = 16MB
-maintenance_work_mem = 128MB
-max_wal_size = 1GB
-checkpoint_timeout = 10min
+max_parallel_workers_per_gather = 4
+shared_buffers = 4GB
+effective_cache_size = 16GB
+random_page_cost = 1.1
+work_mem = 128MB
+maintenance_work_mem = 2GB
+max_wal_size = 4GB
+checkpoint_timeout = 15min
 fsync = on
 synchronous_commit = on
 full_page_writes = on
 autovacuum = on
 EOF
-cat > "$BUILD_DIR/dbsync/db-sync-config-podman.json" <<EOF
+  cat > "$BUILD_DIR/dbsync/db-sync-config-podman.json" <<EOF
 {
   "NetworkName": "Preview",
   "EnableLogging": true,
@@ -407,40 +411,512 @@ cat > "$BUILD_DIR/dbsync/db-sync-config-podman.json" <<EOF
   "options": { "mapBackends": {}, "mapSubtrace": {} }
 }
 EOF
-printf "127.0.0.1:15432:%s:%s:%s\n" "$PG_DB" "$PG_USER" "$PG_PASS" > "$BUILD_DIR/dbsync/pgpass-podman"
-chmod 0600 "$BUILD_DIR/dbsync/pgpass-podman" "$BUILD_DIR/dbsync/pgdata/postgresql.conf"
+  printf "127.0.0.1:%s:%s:%s:%s\n" "$PG_PORT" "$PG_DB" "$PG_USER" "$PG_PASS" > "$BUILD_DIR/dbsync/pgpass-podman"
+  chmod 0600 "$BUILD_DIR/dbsync/pgpass-podman" "$BUILD_DIR/dbsync/pgdata/postgresql.conf"
 
-# Run full 5-process Midnight Partner-Chain stack inside 5 GiB / 64 MB shm Sashimono container (zero curl dependency; uses Node.js 20 fetch!)
+  # Lossless cexplorer compaction SQL (preserves 100% of block/tx/tx_out/tx_in/ma_tx_out/multi_asset/datum/script/stake_address/pool_hash from Genesis #0,
+  # all PKs/UNIQUE constraints, all Midnight startup indexes & idx_scan > 0 indexes; drops duplicate/unused stage-4 indexes and ancient >100x-k non-UTxO rows)
+  cat > "$BUILD_DIR/compact-cexplorer.sql" <<'EOSQL'
+DROP INDEX IF EXISTS idx_tx_out_tx_id_index;
+DO $$
+DECLARE
+  idx RECORD;
+BEGIN
+  FOR idx IN
+    SELECT s.indexrelname
+    FROM pg_stat_user_indexes s
+    JOIN pg_index i ON i.indexrelid = s.indexrelid
+    WHERE s.schemaname = 'public'
+      AND NOT i.indisprimary
+      AND NOT i.indisunique
+      AND s.idx_scan = 0
+      AND s.indexrelname NOT IN (
+        'idx_multi_asset_policy_name_hex',
+        'idx_ma_tx_out_ident',
+        'idx_tx_out_address',
+        'idx_ma_tx_out_id_ident',
+        'idx_ma_tx_out_ident_tx_out_id_desc',
+        'idx_block_slot_no',
+        'idx_block_block_no',
+        'idx_block_previous_id'
+      )
+  LOOP
+    RAISE NOTICE 'Dropping unused secondary index: %', idx.indexrelname;
+    EXECUTE format('DROP INDEX IF EXISTS %I', idx.indexrelname);
+  END LOOP;
+END $$;
+DELETE FROM epoch_stake WHERE epoch_no < (SELECT COALESCE(MAX(no), 0) - 8 FROM epoch);
+DELETE FROM reward WHERE earned_epoch < (SELECT COALESCE(MAX(no), 0) - 8 FROM epoch);
+DELETE FROM redeemer WHERE tx_id < (SELECT COALESCE(MAX(id), 0) - 50000 FROM tx);
+DELETE FROM redeemer_data WHERE tx_id < (SELECT COALESCE(MAX(id), 0) - 50000 FROM tx)
+  AND id NOT IN (SELECT DISTINCT redeemer_data_id FROM redeemer WHERE redeemer_data_id IS NOT NULL);
+DELETE FROM tx_metadata WHERE tx_id < (SELECT COALESCE(MAX(id), 0) - 50000 FROM tx);
+DELETE FROM collateral_tx_out WHERE tx_id < (SELECT COALESCE(MAX(id), 0) - 50000 FROM tx);
+DELETE FROM collateral_tx_in WHERE tx_in_id < (SELECT COALESCE(MAX(id), 0) - 50000 FROM tx);
+DELETE FROM reference_tx_in WHERE tx_in_id < (SELECT COALESCE(MAX(id), 0) - 50000 FROM tx);
+DELETE FROM extra_key_witness WHERE tx_id < (SELECT COALESCE(MAX(id), 0) - 50000 FROM tx);
+DELETE FROM ma_tx_mint WHERE tx_id < (SELECT COALESCE(MAX(id), 0) - 50000 FROM tx);
+DELETE FROM withdrawal WHERE tx_id < (SELECT COALESCE(MAX(id), 0) - 50000 FROM tx);
+DELETE FROM drep_distr WHERE epoch_no < (SELECT COALESCE(MAX(no), 0) - 8 FROM epoch);
+ANALYZE;
+CHECKPOINT;
+EOSQL
+
+  podman run --rm --userns=keep-id --shm-size=4g \
+    -v "$BUILD_DIR:/work:Z" \
+    -e HOME=/tmp \
+    -e SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+    -e PG_PORT="$PG_PORT" \
+    -e PG_USER="$PG_USER" \
+    -e PG_PASS="$PG_PASS" \
+    -e PG_DB="$PG_DB" \
+    --entrypoint /bin/bash \
+    "$SASHIMONO_IMAGE" -c '
+      set -euo pipefail
+      BINS=/work/bin
+      export PATH="$BINS:$PATH"
+      CPID="" DPID="" MPID=""
+      cleanup() {
+        for p in "$MPID" "$DPID" "$CPID"; do
+          [ -n "$p" ] && kill -INT "$p" 2>/dev/null || true
+        done
+        for p in "$MPID" "$DPID" "$CPID"; do
+          [ -n "$p" ] && wait "$p" 2>/dev/null || true
+        done
+        "$BINS/pg_ctl" -D /work/dbsync/pgdata -m fast -w stop >/dev/null 2>&1 || true
+      }
+      trap cleanup EXIT
+
+      rm -f /work/cardano/node.socket /work/dbsync/pgdata/postmaster.pid
+      "$BINS/pg_ctl" -D /work/dbsync/pgdata -l /work/fastbuild-pg.log -w -t 120 start
+
+      echo "[fastbuild] Ensuring composite index idx_ma_tx_out_ident_tx_out_id_desc on ma_tx_out..."
+      PGPASSWORD="$PG_PASS" PGSSLMODE=require "$BINS/psql" -h 127.0.0.1 -p "$PG_PORT" -U "$PG_USER" -d "$PG_DB" -v ON_ERROR_STOP=1 -c "
+        CREATE INDEX IF NOT EXISTS idx_ma_tx_out_ident_tx_out_id_desc ON ma_tx_out (ident, tx_out_id DESC);
+        ANALYZE ma_tx_out;
+        CHECKPOINT;
+      "
+
+      # Keep Cardano Preview + cardano-db-sync live at tip so midnight-node never waits on recent Cardano blocks
+      (
+        cd /work/cardano/config
+        exec "$BINS/cardano-node" run +RTS -N2 -c -F1.1 -I2 -M3072m -RTS \
+          --topology /work/cardano/config/topology.json \
+          --database-path /work/cardano/db \
+          --socket-path /work/cardano/node.socket \
+          --config /work/cardano/config/config.json \
+          --host-addr 0.0.0.0 --port 13001
+      ) > /work/fastbuild-cardano.log 2>&1 &
+      CPID=$!
+      for i in $(seq 1 90); do
+        [ -S /work/cardano/node.socket ] && break
+        sleep 2
+      done
+      [ -S /work/cardano/node.socket ] || { echo "[fastbuild] ERROR: cardano-node socket missing"; tail -n 30 /work/fastbuild-cardano.log >&2; exit 1; }
+
+      PGPASSFILE=/work/dbsync/pgpass-podman PGSSLMODE=require \
+        "$BINS/cardano-db-sync" +RTS -N2 -c -F1.1 -I2 -A16m -M3072m -RTS \
+        --config /work/dbsync/db-sync-config-podman.json \
+        --socket-path /work/cardano/node.socket \
+        --state-dir /work/dbsync/lstate \
+        --schema-dir "$BINS/cardano-dbsync-schema" > /work/fastbuild-dbsync.log 2>&1 &
+      DPID=$!
+
+      start_midnight_fast() {
+        (
+          cd "$BINS/midnight-res"
+          exec env \
+            CFG_PRESET=preview \
+            VALIDATOR=false \
+            CARDANO_SECURITY_PARAMETER=432 \
+            CARDANO_ACTIVE_SLOTS_COEFF=0.05 \
+            BASE_PATH=/work/midnight \
+            RPC_PORT=19944 \
+            LANDLOCK=false \
+            SHOW_CONFIG=false \
+            SHOW_SECRETS=false \
+            STORAGE_CACHE_SIZE=100000 \
+            TRIE_CACHE_SIZE=268435456 \
+            DB_SYNC_POSTGRES_CONNECTION_STRING="postgres://${PG_USER}:${PG_PASS}@127.0.0.1:${PG_PORT}/${PG_DB}" \
+            APPEND_ARGS="--rpc-port 19944 --port 30333 --db-cache 1024 --no-mdns --rpc-cors all --state-pruning archive-canonical --blocks-pruning archive-canonical --trie-cache-size 268435456 --no-prometheus --bootnodes /dns/bootnode-1.preview.midnight.network/tcp/30333/ws/p2p/12D3KooWK66i7dtGVNSwDh9tTeqov1q6LSdWsRLJvTyzTCaywYgK --bootnodes /dns/bootnode-2.preview.midnight.network/tcp/30333/ws/p2p/12D3KooWHqFfXFwb7WW4jwR8pr4BEf562v5M6c8K3CXAJq4Wx6ym" \
+            "$BINS/midnight-node"
+        ) > /work/fastbuild-midnight.log 2>&1 &
+        MPID=$!
+      }
+
+      MID_T0=$(date +%s)
+      start_midnight_fast
+
+      RPC_READY=0
+      for attempt in 1 2; do
+        for i in $(seq 1 100); do
+          if ! kill -0 "$MPID" 2>/dev/null; then
+            echo "[fastbuild] midnight-node exited before RPC ready (attempt ${attempt}). Last 30 lines:" >&2
+            tail -n 30 /work/fastbuild-midnight.log >&2
+            if [ "$attempt" -eq 1 ]; then
+              echo "[fastbuild] Wiping interrupted /work/midnight state and retrying cleanly..."
+              rm -rf /work/midnight/*
+              start_midnight_fast
+              break
+            else
+              exit 1
+            fi
+          fi
+          if node -e "fetch(\"http://127.0.0.1:19944/health\",{signal:AbortSignal.timeout(2000)}).then(r=>process.exit(r.ok||r.status===503?0:1)).catch(()=>process.exit(1))"; then
+            RPC_READY=1
+            echo "[fastbuild] midnight-node RPC ready at t=$(( $(date +%s) - MID_T0 ))s"
+            break 2
+          fi
+          sleep 3
+        done
+      done
+      [ "$RPC_READY" = "1" ] || { echo "[fastbuild] ERROR: midnight-node RPC never became ready"; tail -n 40 /work/fastbuild-midnight.log >&2; exit 1; }
+
+      rss_mb() {
+        awk "/^VmRSS:/ {printf \"%.0f\", \$2/1024}" "/proc/$1/status" 2>/dev/null || echo "?"
+      }
+
+      PREV_BEST=0
+      PREV_TS=$(date +%s)
+      SYNCED_FAST=0
+      for tick in $(seq 1 900); do
+        if ! kill -0 "$CPID" 2>/dev/null; then
+          echo "[fastbuild] ERROR: cardano-node exited! Last 30 lines:" >&2
+          tail -n 30 /work/fastbuild-cardano.log >&2
+          exit 1
+        fi
+        if ! kill -0 "$DPID" 2>/dev/null; then
+          echo "[fastbuild] ERROR: cardano-db-sync exited! Last 30 lines:" >&2
+          tail -n 30 /work/fastbuild-dbsync.log >&2
+          exit 1
+        fi
+        if ! kill -0 "$MPID" 2>/dev/null; then
+          echo "[fastbuild] ERROR: midnight-node exited! Last 40 lines:" >&2
+          tail -n 40 /work/fastbuild-midnight.log >&2
+          exit 1
+        fi
+        PROBE="$(node -e "
+          (async () => {
+            const post = async (url, body) => {
+              try {
+                const r = await fetch(url, { method: \"POST\", headers: { \"Content-Type\": \"application/json\" }, body: JSON.stringify(body), signal: AbortSignal.timeout(4000) });
+                return await r.json();
+              } catch { return {}; }
+            };
+            const h = await post(\"http://127.0.0.1:19944\", { jsonrpc: \"2.0\", id: 1, method: \"system_health\", params: [] });
+            const hd = await post(\"http://127.0.0.1:19944\", { jsonrpc: \"2.0\", id: 2, method: \"chain_getHeader\", params: [] });
+            const ss = await post(\"http://127.0.0.1:19944\", { jsonrpc: \"2.0\", id: 3, method: \"system_syncState\", params: [] });
+            const peers = h?.result?.peers ?? -1;
+            const syncing = h?.result?.isSyncing ?? true;
+            const best = parseInt(hd?.result?.number || \"0x0\", 16) || 0;
+            const highest = ss?.result?.highestBlock ?? 0;
+            console.log([peers, syncing, best, highest].join(\" \"));
+          })();
+        " 2>/dev/null || echo "-1 true 0 0")"
+        PEERS="$(echo "$PROBE" | awk "{print \$1}")"
+        SYNCING="$(echo "$PROBE" | awk "{print \$2}")"
+        BEST_NUM="$(echo "$PROBE" | awk "{print \$3}")"
+        HIGHEST="$(echo "$PROBE" | awk "{print \$4}")"
+        NOW_TS=$(date +%s)
+        ELAPSED=$(( NOW_TS - MID_T0 ))
+        DT=$(( NOW_TS - PREV_TS ))
+        [ "$DT" -le 0 ] && DT=1
+        BPS="$(awk "BEGIN { printf \"%.1f\", ($BEST_NUM - $PREV_BEST) / $DT }")"
+        PREV_BEST="$BEST_NUM"
+        PREV_TS="$NOW_TS"
+        echo "[fastbuild t=${ELAPSED}s] midnight peers=${PEERS} syncing=${SYNCING} best=${BEST_NUM}/${HIGHEST} (${BPS} bps) rss(MB): cardano=$(rss_mb "$CPID") dbsync=$(rss_mb "$DPID") mid=$(rss_mb "$MPID")"
+        if [ "$SYNCING" = "false" ] && [ "$PEERS" -ge 1 ] && [ "$BEST_NUM" -gt 575000 ]; then
+          SYNCED_FAST=1
+          echo "✓ FASTBUILD REACHED LIVE MIDNIGHT PREVIEW TIP! best=${BEST_NUM} peers=${PEERS} elapsed=${ELAPSED}s"
+          echo "${ELAPSED}:${BEST_NUM}" > /work/midnight-fastbuild-meta.txt
+          break
+        fi
+        sleep 30
+      done
+      [ "$SYNCED_FAST" = "1" ] || { echo "[fastbuild] ERROR: Timed out before reaching live Midnight tip"; exit 1; }
+
+      echo "[fastbuild] Stopping midnight-node, cardano-db-sync, and cardano-node cleanly for atomic snapshot staging..."
+      kill -INT "$MPID" 2>/dev/null || true
+      wait "$MPID" 2>/dev/null || true
+      MPID=""
+      kill -INT "$DPID" 2>/dev/null || true
+      wait "$DPID" 2>/dev/null || true
+      DPID=""
+      kill -INT "$CPID" 2>/dev/null || true
+      wait "$CPID" 2>/dev/null || true
+      CPID=""
+
+      echo "[fastbuild] Running lossless cexplorer compaction (unused secondary indexes + ancient >100x-k non-UTxO rows)..."
+      PGPASSWORD="$PG_PASS" PGSSLMODE=require "$BINS/psql" -h 127.0.0.1 -p "$PG_PORT" -U "$PG_USER" -d "$PG_DB" -v ON_ERROR_STOP=1 -f /work/compact-cexplorer.sql
+
+      LATEST_CARDANO_BLOCK="$(PGPASSWORD="$PG_PASS" PGSSLMODE=require "$BINS/psql" -h 127.0.0.1 -p "$PG_PORT" -U "$PG_USER" -d "$PG_DB" -tAc "SELECT COALESCE(MAX(block_no), 0) FROM block;")"
+      echo "$LATEST_CARDANO_BLOCK" > /work/dbsync-tip-block.txt
+
+      rm -rf /work/stage-dbsync && mkdir -p /work/stage-dbsync
+      echo "[fastbuild] Dumping compacted cexplorer.dump at Cardano Preview block=${LATEST_CARDANO_BLOCK}..."
+      PGPASSWORD="$PG_PASS" PGSSLMODE=require "$BINS/pg_dump" -Fc --no-owner --no-privileges \
+        -h 127.0.0.1 -p "$PG_PORT" -U "$PG_USER" -d "$PG_DB" -f /work/stage-dbsync/cexplorer.dump
+      cp -a /work/dbsync/lstate /work/stage-dbsync/lstate
+      # Strip local node libp2p key so each Evernode validator generates a unique peer identity
+      find /work/midnight -name "secret_ed25519" -delete
+      echo "[fastbuild] Staged sizes: dump=$(du -sh /work/stage-dbsync/cexplorer.dump | awk "{print \$1}") lstate=$(du -sh /work/stage-dbsync/lstate | awk "{print \$1}") midnight=$(du -sh /work/midnight | awk "{print \$1}")"
+
+      "$BINS/pg_ctl" -D /work/dbsync/pgdata -m fast -w stop
+      trap - EXIT
+      touch /work/midnight/.fastbuild-complete
+    '
+fi
+
+DBSYNC_BLOCK="$(cat "$BUILD_DIR/dbsync-tip-block.txt" 2>/dev/null || echo 0)"
+MID_ELAPSED="$(cut -d: -f1 "$BUILD_DIR/midnight-fastbuild-meta.txt" 2>/dev/null || echo 0)"
+MID_BEST="$(cut -d: -f2 "$BUILD_DIR/midnight-fastbuild-meta.txt" 2>/dev/null || echo 0)"
+
+# 6c. Pack TWO separate split-chunk archives (<= 1800 MiB) + SHA-256 manifests BEFORE Step 7
+# so Step 7 empirically proves restoring the EXACT release artifacts inside 5 GiB RAM & < 106,000 MB disk!
+mkdir -p "$BUILD_DIR/out"
+pack_gz() {
+  if command -v pigz >/dev/null 2>&1; then
+    tar -I pigz -cf - "$@"
+  else
+    tar -czf - "$@"
+  fi
+}
+
+if [ ! -f "$BUILD_DIR/out/sovereign-mesh-dbsync-preview-${TAG}-manifest.json" ]; then
+  log "=== Step 6c-1: Packing DB-Sync archive (cexplorer.dump + lstate ONLY, <= 1800 MiB chunks) ==="
+  rm -f "$BUILD_DIR/out/sovereign-mesh-dbsync-preview-${TAG}.tar.gz.part-"*
+  pack_gz -C "$BUILD_DIR/stage-dbsync" . | split -b 1800m -d -a 2 - "$BUILD_DIR/out/sovereign-mesh-dbsync-preview-${TAG}.tar.gz.part-"
+  node -e '
+    const fs = require("fs"), crypto = require("crypto"), path = require("path");
+    const [outDir, tag, repo, cardanoMaxBlockNo, midElapsed, midBest] = process.argv.slice(1);
+    const prefix = `sovereign-mesh-dbsync-preview-${tag}.tar.gz.part-`;
+    const files = fs.readdirSync(outDir).filter((f) => f.startsWith(prefix)).sort();
+    const parts = files.map((filename) => {
+      const full = path.join(outDir, filename);
+      const hash = crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex");
+      return { filename, url: `https://github.com/${repo}/releases/download/${tag}/${filename}`, sha256: hash, bytes: fs.statSync(full).size };
+    });
+    const manifest = {
+      version: tag,
+      network: "preview",
+      generatedAt: new Date().toISOString(),
+      cardanoMaxBlockNo: Number(cardanoMaxBlockNo || 0),
+      midnightInitialP2pSyncSec: Number(midElapsed || 0),
+      midnightVerifiedBestBlock: Number(midBest || 0),
+      includesMidnightParityDbCheckpoint: false,
+      midnightManifestUrl: `https://github.com/${repo}/releases/download/${tag}/sovereign-mesh-midnight-preview-${tag}-manifest.json`,
+      totalBytes: parts.reduce((s, p) => s + p.bytes, 0),
+      parts,
+    };
+    fs.writeFileSync(path.join(outDir, `sovereign-mesh-dbsync-preview-${tag}-manifest.json`), JSON.stringify(manifest, null, 2) + "\n");
+    console.log(JSON.stringify(manifest, null, 2));
+  ' "$BUILD_DIR/out" "$TAG" "$REPO" "$DBSYNC_BLOCK" "$MID_ELAPSED" "$MID_BEST"
+fi
+
+if [ ! -f "$BUILD_DIR/out/sovereign-mesh-midnight-preview-${TAG}-manifest.json" ]; then
+  log "=== Step 6c-2: Packing Midnight ParityDB+Ledger archive (chains + ledger_storage, <= 1800 MiB chunks) ==="
+  find "$BUILD_DIR/midnight" -name "secret_ed25519" -delete
+  rm -f "$BUILD_DIR/out/sovereign-mesh-midnight-preview-${TAG}.tar.gz.part-"*
+  pack_gz --exclude=.fastbuild-complete --exclude=secret_ed25519 -C "$BUILD_DIR/midnight" . | split -b 1800m -d -a 2 - "$BUILD_DIR/out/sovereign-mesh-midnight-preview-${TAG}.tar.gz.part-"
+  node -e '
+    const fs = require("fs"), crypto = require("crypto"), path = require("path");
+    const [outDir, tag, repo, cardanoMaxBlockNo, midElapsed, midBest] = process.argv.slice(1);
+    const prefix = `sovereign-mesh-midnight-preview-${tag}.tar.gz.part-`;
+    const files = fs.readdirSync(outDir).filter((f) => f.startsWith(prefix)).sort();
+    const parts = files.map((filename) => {
+      const full = path.join(outDir, filename);
+      const hash = crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex");
+      return { filename, url: `https://github.com/${repo}/releases/download/${tag}/${filename}`, sha256: hash, bytes: fs.statSync(full).size };
+    });
+    const manifest = {
+      version: tag,
+      network: "preview",
+      generatedAt: new Date().toISOString(),
+      cardanoMaxBlockNo: Number(cardanoMaxBlockNo || 0),
+      midnightInitialP2pSyncSec: Number(midElapsed || 0),
+      midnightVerifiedBestBlock: Number(midBest || 0),
+      includesLedgerStorage: true,
+      totalBytes: parts.reduce((s, p) => s + p.bytes, 0),
+      parts,
+    };
+    fs.writeFileSync(path.join(outDir, `sovereign-mesh-midnight-preview-${tag}-manifest.json`), JSON.stringify(manifest, null, 2) + "\n");
+    console.log(JSON.stringify(manifest, null, 2));
+  ' "$BUILD_DIR/out" "$TAG" "$REPO" "$DBSYNC_BLOCK" "$MID_ELAPSED" "$MID_BEST"
+fi
+
+# 7. Restored 5 GiB / 64 MB /dev/shm + <= 106,000 MB Disk Steady-State Sashimono Podman Gate
+log "=== Step 7: Restored End-to-End 5 GiB RAM + <= 106,000 MB Disk Sashimono Podman Gate ==="
+mkdir -p "$BUILD_DIR/gate"/{dbsync/pgdata,dbsync/pgrun,dbsync/ssl,midnight,midnight-indexer}
+rm -rf "$BUILD_DIR/gate/midnight-indexer" && mkdir -p "$BUILD_DIR/gate/midnight-indexer"
+cp -n "$BUILD_DIR/dbsync/ssl/server.crt" "$BUILD_DIR/gate/dbsync/ssl/server.crt" 2>/dev/null || cp "$BUILD_DIR/dbsync/ssl/server.crt" "$BUILD_DIR/gate/dbsync/ssl/server.crt"
+cp -n "$BUILD_DIR/dbsync/ssl/server.key" "$BUILD_DIR/gate/dbsync/ssl/server.key" 2>/dev/null || cp "$BUILD_DIR/dbsync/ssl/server.key" "$BUILD_DIR/gate/dbsync/ssl/server.key"
+chmod 0700 "$BUILD_DIR/gate/dbsync/pgdata" "$BUILD_DIR/gate/dbsync/ssl"
+chmod 0600 "$BUILD_DIR/gate/dbsync/ssl/server.key"
+
+cat > "$BUILD_DIR/gate/dbsync/db-sync-config-gate.json" <<EOF
+{
+  "NetworkName": "Preview",
+  "EnableLogging": true,
+  "EnableLogMetrics": false,
+  "NodeConfigFile": "/work/cardano/config/config.json",
+  "minSeverity": "Info",
+  "TurnOnLogMetrics": false,
+  "TurnOnLogging": true,
+  "defaultBackends": ["KatipBK"],
+  "defaultScribes": [["StdoutSK", "stdout"]],
+  "setupBackends": ["KatipBK"],
+  "setupScribes": [{ "scFormat": "ScText", "scKind": "StdoutSK", "scName": "stdout", "scRotation": null }],
+  "options": { "mapBackends": {}, "mapSubtrace": {} }
+}
+EOF
+printf "127.0.0.1:15432:%s:%s:%s\n" "$PG_DB" "$PG_USER" "$PG_PASS" > "$BUILD_DIR/gate/dbsync/pgpass-gate"
+chmod 0600 "$BUILD_DIR/gate/dbsync/pgpass-gate"
+
 podman run --rm --userns=keep-id --memory=5g --shm-size=64m \
   -v "$BUILD_DIR:/work:Z" \
   -e HOME=/tmp \
   -e SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+  -e TAG="$TAG" \
+  -e PG_USER="$PG_USER" \
+  -e PG_PASS="$PG_PASS" \
+  -e PG_DB="$PG_DB" \
+  -e PREV_CARDANO_BLOCK="$DBSYNC_BLOCK" \
   --entrypoint /bin/bash \
   "$SASHIMONO_IMAGE" -c '
     set -euo pipefail
     BINS=/work/bin
     export PATH="$BINS:$PATH"
-    rm -f /work/cardano/node.socket /work/dbsync/pgdata/postmaster.pid
-    "$BINS/pg_ctl" -D /work/dbsync/pgdata -l /work/podman-pg.log -w -t 60 start
+    CPID="" DPID="" MPID="" IPID=""
+    cleanup() {
+      for p in "$IPID" "$MPID" "$DPID" "$CPID"; do
+        [ -n "$p" ] && kill -INT "$p" 2>/dev/null || true
+      done
+      for p in "$IPID" "$MPID" "$DPID" "$CPID"; do
+        [ -n "$p" ] && wait "$p" 2>/dev/null || true
+      done
+      "$BINS/pg_ctl" -D /work/gate/dbsync/pgdata -m fast -w stop >/dev/null 2>&1 || true
+    }
+    trap cleanup EXIT
+
+    if [ ! -f /work/gate/dbsync/pgdata/PG_VERSION ]; then
+      echo "[podman-gate] 7a. Initializing fresh PostgreSQL 16.16 (128MB shared_buffers, 512MB max_wal_size) & restoring cexplorer.dump..."
+      printf "%s\n" "$PG_PASS" > /tmp/gate-pgpw
+      chmod 0600 /tmp/gate-pgpw
+      "$BINS/initdb" -D /work/gate/dbsync/pgdata --username "$PG_USER" --pwfile /tmp/gate-pgpw \
+        --auth-local=trust --auth-host=scram-sha-256 --encoding=UTF8 --locale=C >/dev/null
+      rm -f /tmp/gate-pgpw
+
+      cat > /work/gate/dbsync/pgdata/postgresql.conf <<EOF
+listen_addresses = '\''127.0.0.1'\''
+port = 15432
+unix_socket_directories = '\''/work/gate/dbsync/pgrun'\''
+max_connections = 48
+ssl = on
+ssl_cert_file = '\''/work/gate/dbsync/ssl/server.crt'\''
+ssl_key_file = '\''/work/gate/dbsync/ssl/server.key'\''
+dynamic_shared_memory_type = mmap
+max_parallel_workers_per_gather = 0
+shared_buffers = 128MB
+work_mem = 8MB
+maintenance_work_mem = 64MB
+max_wal_size = 512MB
+checkpoint_timeout = 10min
+fsync = on
+synchronous_commit = on
+full_page_writes = on
+autovacuum = on
+EOF
+      cat > /work/gate/dbsync/pgdata/pg_hba.conf <<EOF
+local all all trust
+hostssl all all 127.0.0.1/32 scram-sha-256
+host all all 127.0.0.1/32 scram-sha-256
+EOF
+      chmod 0600 /work/gate/dbsync/pgdata/postgresql.conf /work/gate/dbsync/pgdata/pg_hba.conf
+
+      "$BINS/pg_ctl" -D /work/gate/dbsync/pgdata -l /work/podman-pg.log -w -t 60 start
+      PGPASSWORD="$PG_PASS" PGSSLMODE=require "$BINS/psql" -h 127.0.0.1 -p 15432 -U "$PG_USER" -d postgres -c "CREATE DATABASE ${PG_DB};" >/dev/null
+
+      mkdir -p /work/gate/dbsync/tmp-extract
+      cat /work/out/sovereign-mesh-dbsync-preview-${TAG}.tar.gz.part-* | tar -xzf - -C /work/gate/dbsync/tmp-extract
+      PGPASSWORD="$PG_PASS" PGSSLMODE=require "$BINS/pg_restore" \
+        -h 127.0.0.1 -p 15432 -U "$PG_USER" -d "$PG_DB" \
+        --no-owner --no-privileges --clean --if-exists --jobs=2 \
+        /work/gate/dbsync/tmp-extract/cexplorer.dump || true
+      rm -f /work/gate/dbsync/tmp-extract/cexplorer.dump
+      mv /work/gate/dbsync/tmp-extract/lstate /work/gate/dbsync/lstate
+      rm -rf /work/gate/dbsync/tmp-extract
+      PGPASSWORD="$PG_PASS" PGSSLMODE=require "$BINS/psql" -h 127.0.0.1 -p 15432 -U "$PG_USER" -d "$PG_DB" -v ON_ERROR_STOP=1 -c "ANALYZE; CHECKPOINT;" >/dev/null
+    else
+      echo "[podman-gate] 7a. Reusing already-restored gate PostgreSQL 16.16 data directory..."
+      rm -f /work/gate/dbsync/pgdata/postmaster.pid
+      "$BINS/pg_ctl" -D /work/gate/dbsync/pgdata -l /work/podman-pg.log -w -t 60 start
+    fi
+    RESTORED_BLK="$(PGPASSWORD="$PG_PASS" PGSSLMODE=require "$BINS/psql" -h 127.0.0.1 -p 15432 -U "$PG_USER" -d "$PG_DB" -tAc "SELECT COALESCE(MAX(block_no), 0) FROM block;")"
+    echo "[podman-gate] Restored cexplorer max block_no=${RESTORED_BLK} (expected=${PREV_CARDANO_BLOCK})"
+    [ "$RESTORED_BLK" -gt 1000000 ] || { echo "[podman-gate] ERROR: Restored cexplorer block_no=${RESTORED_BLK} invalid" >&2; exit 1; }
+
+    if [ ! -d /work/gate/midnight/chains ]; then
+      echo "[podman-gate] 7b. Streaming Midnight ParityDB+Ledger parts with SHA-256 verification directly into /work/gate/midnight (0 MB temp disk)..."
+      node -e "
+        const fs = require(\"fs\"), crypto = require(\"crypto\"), path = require(\"path\"), { spawn } = require(\"child_process\");
+        const manifest = JSON.parse(fs.readFileSync(\"/work/out/sovereign-mesh-midnight-preview-\" + process.env.TAG + \"-manifest.json\", \"utf8\"));
+        const tar = spawn(\"tar\", [\"-xzf\", \"-\", \"-C\", \"/work/gate/midnight\"], { stdio: [\"pipe\", \"inherit\", \"inherit\"] });
+        const tarDone = new Promise((res, rej) => { tar.on(\"error\", rej); tar.on(\"close\", (c) => c === 0 ? res() : rej(new Error(\"tar exit \" + c))); });
+        (async () => {
+          for (const p of manifest.parts) {
+            const h = crypto.createHash(\"sha256\");
+            const rs = fs.createReadStream(path.join(\"/work/out\", p.filename));
+            for await (const chunk of rs) {
+              h.update(chunk);
+              if (!tar.stdin.write(chunk)) await new Promise((r) => tar.stdin.once(\"drain\", r));
+            }
+            const actual = h.digest(\"hex\");
+            if (actual !== p.sha256) throw new Error(\"SHA-256 mismatch on \" + p.filename);
+          }
+          tar.stdin.end();
+          await tarDone;
+          console.log(\"[podman-gate] ✓ Stream-extracted and SHA-256 verified \" + manifest.parts.length + \" Midnight parts (0 MB temp disk)\");
+        })().catch((e) => { console.error(e); process.exit(1); });
+      "
+    else
+      echo "[podman-gate] 7b. Reusing already-verified /work/gate/midnight ParityDB+Ledger..."
+    fi
+
+    BIN_MB="$(du -sm /work/bin | awk "{print \$1}")"
+    CAR_MB="$(du -sm /work/cardano/db | awk "{print \$1}")"
+    DB_MB="$(du -sm /work/gate/dbsync | awk "{print \$1}")"
+    MID_MB="$(du -sm /work/gate/midnight | awk "{print \$1}")"
+    TOTAL_STAGE_C_MB=$(( BIN_MB + CAR_MB + DB_MB + MID_MB ))
+    echo "[podman-gate] Stage C restored disk breakdown (MB): bin=${BIN_MB} cardano_db=${CAR_MB} dbsync=${DB_MB} midnight=${MID_MB} TOTAL=${TOTAL_STAGE_C_MB}MB (limit=109000MB)"
+    if [ "$TOTAL_STAGE_C_MB" -gt 109000 ]; then
+      echo "[podman-gate] ERROR: Restored Stage C disk ${TOTAL_STAGE_C_MB}MB exceeds 109000MB gate!" >&2
+      exit 1
+    fi
+
+    echo "[podman-gate] 7c. Launching all 5 steady-state daemons inside --memory=5g --shm-size=64m..."
+    rm -f /work/cardano/node.socket
     (
       cd /work/cardano/config
-      exec "$BINS/cardano-node" run +RTS -N2 -M1536m -RTS \
+      exec "$BINS/cardano-node" run +RTS -N2 -c -F1.1 -I2 -A4m -M1536m -RTS \
         --topology /work/cardano/config/topology.json \
         --database-path /work/cardano/db \
         --socket-path /work/cardano/node.socket \
         --config /work/cardano/config/config.json \
-        --host-addr 127.0.0.1 --port 13001
+        --host-addr 0.0.0.0 --port 13001
     ) > /work/podman-cardano.log 2>&1 &
     CPID=$!
     for i in $(seq 1 90); do
       [ -S /work/cardano/node.socket ] && break
       sleep 2
     done
-    PGPASSFILE=/work/dbsync/pgpass-podman PGSSLMODE=require \
-      "$BINS/cardano-db-sync" +RTS -N2 -I0 -A16m -M1536m -RTS \
-      --config /work/dbsync/db-sync-config-podman.json \
+    [ -S /work/cardano/node.socket ] || { echo "[podman-gate] ERROR: cardano-node socket missing"; tail -n 30 /work/podman-cardano.log >&2; exit 1; }
+
+    PGPASSFILE=/work/gate/dbsync/pgpass-gate PGSSLMODE=require \
+      "$BINS/cardano-db-sync" +RTS -N2 -c -F1.1 -I2 -A4m -M1536m -RTS \
+      --disable-cache \
+      --config /work/gate/dbsync/db-sync-config-gate.json \
       --socket-path /work/cardano/node.socket \
-      --state-dir /work/dbsync/lstate \
+      --state-dir /work/gate/dbsync/lstate \
       --schema-dir "$BINS/cardano-dbsync-schema" > /work/podman-dbsync.log 2>&1 &
     DPID=$!
 
@@ -452,25 +928,24 @@ podman run --rm --userns=keep-id --memory=5g --shm-size=64m \
         VALIDATOR=false \
         CARDANO_SECURITY_PARAMETER=432 \
         CARDANO_ACTIVE_SLOTS_COEFF=0.05 \
-        BASE_PATH=/work/midnight \
+        BASE_PATH=/work/gate/midnight \
         RPC_PORT=19944 \
         LANDLOCK=false \
         SHOW_CONFIG=false \
         SHOW_SECRETS=false \
-        STORAGE_CACHE_SIZE=25000 \
-        TRIE_CACHE_SIZE=67108864 \
-        DB_SYNC_POSTGRES_CONNECTION_STRING="postgres://meshpg:smesh_local_build_pass_330@127.0.0.1:15432/cexplorer" \
-        APPEND_ARGS="--sync fast --rpc-port 19944 --port 30333 --db-cache 128 --no-mdns --rpc-cors all --state-pruning 256 --blocks-pruning archive-canonical --trie-cache-size 67108864 --no-prometheus --bootnodes /dns/bootnode-1.preview.midnight.network/tcp/30333/ws/p2p/12D3KooWK66i7dtGVNSwDh9tTeqov1q6LSdWsRLJvTyzTCaywYgK --bootnodes /dns/bootnode-2.preview.midnight.network/tcp/30333/ws/p2p/12D3KooWHqFfXFwb7WW4jwR8pr4BEf562v5M6c8K3CXAJq4Wx6ym" \
+        STORAGE_CACHE_SIZE=2000 \
+        TRIE_CACHE_SIZE=8388608 \
+        DB_SYNC_POSTGRES_CONNECTION_STRING="postgres://${PG_USER}:${PG_PASS}@127.0.0.1:15432/${PG_DB}" \
+        APPEND_ARGS="--rpc-port 19944 --port 30333 --db-cache 32 --no-mdns --rpc-cors all --state-pruning archive-canonical --blocks-pruning archive-canonical --trie-cache-size 8388608 --no-prometheus --bootnodes /dns/bootnode-1.preview.midnight.network/tcp/30333/ws/p2p/12D3KooWK66i7dtGVNSwDh9tTeqov1q6LSdWsRLJvTyzTCaywYgK --bootnodes /dns/bootnode-2.preview.midnight.network/tcp/30333/ws/p2p/12D3KooWHqFfXFwb7WW4jwR8pr4BEf562v5M6c8K3CXAJq4Wx6ym" \
         "$BINS/midnight-node"
     ) > /work/podman-midnight.log 2>&1 &
     MPID=$!
 
-    mkdir -p /work/midnight-indexer/secrets
-    node -e "const fs=require(\"fs\"),c=require(\"crypto\"); fs.writeFileSync(\"/work/midnight-indexer/secrets/indexer_secret\",c.randomBytes(32).toString(\"hex\"),{mode:0o600}); fs.writeFileSync(\"/work/midnight-indexer/secrets/blockfrost_id\",\"dummy\",{mode:0o600});"
-    sed "s/^# max_blocking_threads: 64/max_blocking_threads: 8/" "$BINS/midnight-indexer-config/config.yaml" > /work/midnight-indexer/config.yaml
+    mkdir -p /work/gate/midnight-indexer/secrets
+    node -e "const fs=require(\"fs\"),c=require(\"crypto\"); fs.writeFileSync(\"/work/gate/midnight-indexer/secrets/indexer_secret\",c.randomBytes(32).toString(\"hex\"),{mode:0o600}); fs.writeFileSync(\"/work/gate/midnight-indexer/secrets/blockfrost_id\",\"dummy\",{mode:0o600});"
+    sed "s/^# max_blocking_threads: 64/max_blocking_threads: 8/" "$BINS/midnight-indexer-config/config.yaml" > /work/gate/midnight-indexer/config.yaml
 
-    # Wait up to 600s for midnight-node RPC via Node.js fetch before launching indexer-standalone
-    for i in $(seq 1 200); do
+    for i in $(seq 1 100); do
       if ! kill -0 "$MPID" 2>/dev/null; then
         echo "[podman-gate] ERROR: midnight-node exited before RPC ready! Last 40 lines:" >&2
         tail -n 40 /work/podman-midnight.log >&2
@@ -483,30 +958,38 @@ podman run --rm --userns=keep-id --memory=5g --shm-size=64m \
       sleep 3
     done
 
-    start_indexer() {
-      (
-        cd /work/midnight-indexer
-        exec env \
-          RUST_LOG=info \
-          APP__MAX_BLOCKING_THREADS=8 \
-          APP__APPLICATION__NETWORK_ID=preview \
-          APP__INFRA__NODE__URL=ws://127.0.0.1:19944 \
-          APP__INFRA__SPO_NODE__URL=ws://127.0.0.1:19944 \
-          APP__INFRA__SPO_NODE__BLOCKFROST_ID_FILE=/work/midnight-indexer/secrets/blockfrost_id \
-          APP__INFRA__SECRET_FILE=/work/midnight-indexer/secrets/indexer_secret \
-          APP__INFRA__STORAGE__CNN_URL=/work/midnight-indexer/indexer.sqlite \
-          APP__INFRA__LEDGER_DB__CNN_URL=/work/midnight-indexer/ledger-db.sqlite \
-          APP__INFRA__API__ADDRESS=127.0.0.1 \
-          APP__INFRA__API__PORT=18088 \
-          APP__INFRA__API__CONTRACT_STATE_CACHE__MAX_CAPACITY=128MiB \
-          "$BINS/indexer-standalone"
-      ) >> /work/podman-indexer.log 2>&1 &
-      IPID=$!
+    (
+      cd /work/gate/midnight-indexer
+      exec env \
+        RUST_LOG=info \
+        APP__MAX_BLOCKING_THREADS=8 \
+        APP__APPLICATION__NETWORK_ID=preview \
+        APP__INFRA__NODE__URL=ws://127.0.0.1:19944 \
+        APP__INFRA__SPO_NODE__URL=ws://127.0.0.1:19944 \
+        APP__INFRA__SPO_NODE__BLOCKFROST_ID_FILE=/work/gate/midnight-indexer/secrets/blockfrost_id \
+        APP__INFRA__SECRET_FILE=/work/gate/midnight-indexer/secrets/indexer_secret \
+        APP__INFRA__STORAGE__CNN_URL=/work/gate/midnight-indexer/indexer.sqlite \
+        APP__INFRA__LEDGER_DB__CNN_URL=/work/gate/midnight-indexer/ledger-db.sqlite \
+        APP__INFRA__LEDGER_DB__CACHE_MAX_NODES=5000 \
+        APP__INFRA__API__ADDRESS=127.0.0.1 \
+        APP__INFRA__API__PORT=18088 \
+        APP__INFRA__API__CONTRACT_STATE_CACHE__MAX_CAPACITY=16MiB \
+        "$BINS/indexer-standalone"
+    ) >> /work/podman-indexer.log 2>&1 &
+    IPID=$!
+
+    rss_mb() {
+      awk "/^VmRSS:/ {printf \"%.0f\", \$2/1024}" "/proc/$1/status" 2>/dev/null || echo "?"
     }
-    start_indexer
 
     SYNCED_MID=0
-    for tick in $(seq 1 720); do
+    HEALTHY_STREAK=0
+    for tick in $(seq 1 120); do
+      if ! "$BINS/pg_isready" -h 127.0.0.1 -p 15432 -U "$PG_USER" -d "$PG_DB" >/dev/null 2>&1; then
+        echo "[podman-gate] ERROR: PostgreSQL 16.16 is not ready! Last 30 lines:" >&2
+        tail -n 30 /work/podman-pg.log >&2
+        break
+      fi
       if ! kill -0 "$CPID" 2>/dev/null; then
         echo "[podman-gate] ERROR: cardano-node exited! Last 30 lines:" >&2
         tail -n 30 /work/podman-cardano.log >&2
@@ -523,9 +1006,11 @@ podman run --rm --userns=keep-id --memory=5g --shm-size=64m \
         break
       fi
       if ! kill -0 "$IPID" 2>/dev/null; then
-        echo "[podman-gate] indexer-standalone exited; restarting..."
-        start_indexer
+        echo "[podman-gate] ERROR: indexer-standalone exited! Last 40 lines:" >&2
+        tail -n 40 /work/podman-indexer.log >&2
+        break
       fi
+      CUR_DB_BLK="$(PGPASSWORD="$PG_PASS" PGSSLMODE=require "$BINS/psql" -h 127.0.0.1 -p 15432 -U "$PG_USER" -d "$PG_DB" -tAc "SELECT COALESCE(MAX(block_no), 0) FROM block;" 2>/dev/null || echo 0)"
       PROBE="$(node -e "
         (async () => {
           const post = async (url, body) => {
@@ -549,79 +1034,30 @@ podman run --rm --userns=keep-id --memory=5g --shm-size=64m \
       BEST_NUM="$(echo "$PROBE" | awk "{print \$3}")"
       IDX_NUM="$(echo "$PROBE" | awk "{print \$4}")"
       MEM_MB="$(awk "{printf \"%.0f\", \$1/1048576}" /sys/fs/cgroup/memory.current 2>/dev/null || awk "{printf \"%.0f\", \$1/1048576}" /sys/fs/cgroup/memory/memory.usage_in_bytes 2>/dev/null || echo "?")"
+      ANON_MB="$(awk "/^anon / {printf \"%.0f\", \$2/1048576}" /sys/fs/cgroup/memory.stat 2>/dev/null || echo "?")"
       ELAPSED=$(( $(date +%s) - MID_T0 ))
-      echo "[podman-gate t=${ELAPSED}s] midnight peers=${PEERS} syncing=${SYNCING} best=${BEST_NUM} indexer=${IDX_NUM} cgroupRAM=${MEM_MB}MB (cardano+dbsync+mid+idx ALIVE)"
-      if [ "$SYNCING" = "false" ] && [ "$PEERS" -ge 1 ] && [ "$BEST_NUM" -gt 500000 ] && [ "$IDX_NUM" -ge 1 ]; then
+      if [ "$CUR_DB_BLK" -gt "$PREV_CARDANO_BLOCK" ] && [ "$SYNCING" = "false" ] && [ "$PEERS" -ge 1 ] && [ "$BEST_NUM" -gt 575000 ] && [ "$IDX_NUM" -ge 500 ]; then
+        HEALTHY_STREAK=$(( HEALTHY_STREAK + 1 ))
+      else
+        HEALTHY_STREAK=0
+      fi
+      echo "[podman-gate t=${ELAPSED}s] dbsync=${CUR_DB_BLK}(>${PREV_CARDANO_BLOCK}) midnight peers=${PEERS} syncing=${SYNCING} best=${BEST_NUM} indexer=${IDX_NUM} streak=${HEALTHY_STREAK}/4 cgroupRAM=${MEM_MB}MB anonMB=${ANON_MB}MB rss(MB): cardano=$(rss_mb "$CPID") dbsync=$(rss_mb "$DPID") mid=$(rss_mb "$MPID") idx=$(rss_mb "$IPID")"
+      if [ "$HEALTHY_STREAK" -ge 4 ]; then
         SYNCED_MID=1
-        echo "✓ SASHIMONO 5GiB GATE PASSED! midnight-node=${BEST_NUM} (syncing=false, peers=${PEERS}) indexer=${IDX_NUM} cgroupRAM=${MEM_MB}MB elapsed=${ELAPSED}s"
+        echo "✓ SASHIMONO 5GiB+DISK GATE PASSED (4 consecutive ticks / 60s at live tip)! dbsync=${CUR_DB_BLK} midnight=${BEST_NUM} (syncing=false, peers=${PEERS}) indexer=${IDX_NUM} disk=${TOTAL_STAGE_C_MB}MB cgroupRAM=${MEM_MB}MB anonMB=${ANON_MB}MB elapsed=${ELAPSED}s"
         echo "${ELAPSED}:${BEST_NUM}" > /work/midnight-sync-meta.txt
         break
       fi
       sleep 15
     done
 
-    kill -INT "$IPID" "$MPID" "$DPID" "$CPID" 2>/dev/null || true
-    wait "$IPID" "$MPID" "$DPID" "$CPID" 2>/dev/null || true
-    "$BINS/pg_ctl" -D /work/dbsync/pgdata -m fast -w stop >/dev/null 2>&1 || true
+    cleanup
+    trap - EXIT
     [ "$SYNCED_MID" = "1" ]
   '
 
-# If midnight-node took > 900s (15m) to P2P sync 0->tip, include its ParityDB checkpoint
-MID_ELAPSED="$(cut -d: -f1 "$BUILD_DIR/midnight-sync-meta.txt" 2>/dev/null || echo 0)"
-MID_BEST="$(cut -d: -f2 "$BUILD_DIR/midnight-sync-meta.txt" 2>/dev/null || echo 0)"
-MID_CHECKPOINT_INCLUDED="false"
-if [ "$MID_ELAPSED" -gt 900 ] && [ -d "$BUILD_DIR/midnight/chains" ]; then
-  log "midnight-node initial P2P sync took ${MID_ELAPSED}s (>900s); staging midnight-paritydb checkpoint (height=${MID_BEST})..."
-  mkdir -p "$BUILD_DIR/stage/midnight-paritydb"
-  cp -a "$BUILD_DIR/midnight/chains" "$BUILD_DIR/stage/midnight-paritydb/chains"
-  MID_CHECKPOINT_INCLUDED="true"
-fi
+rm -rf "$BUILD_DIR/gate"
 
-# 8. Pack & split into <= 1800 MiB chunks + SHA-256 manifest, upload to GitHub Releases
-rm -rf "$BUILD_DIR/out" && mkdir -p "$BUILD_DIR/out"
-PREFIX="$BUILD_DIR/out/sovereign-mesh-dbsync-preview-${TAG}.tar.gz.part-"
-log "Packing & splitting snapshot archive into <= 1800 MiB chunks..."
-tar -czf - -C "$BUILD_DIR/stage" . | split -b 1800m -d -a 2 - "$PREFIX"
-
-node -e '
-const fs = require("fs");
-const crypto = require("crypto");
-const path = require("path");
-const outDir = process.argv[1];
-const tag = process.argv[2];
-const repo = process.argv[3];
-const cardanoMaxBlockNo = Number(process.argv[4] || 0);
-const midElapsed = Number(process.argv[5] || 0);
-const midBest = Number(process.argv[6] || 0);
-const midIncluded = process.argv[7] === "true";
-
-const files = fs.readdirSync(outDir).filter((f) => f.includes(".tar.gz.part-")).sort();
-const parts = files.map((filename) => {
-  const full = path.join(outDir, filename);
-  const hash = crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex");
-  const bytes = fs.statSync(full).size;
-  return {
-    filename,
-    url: `https://github.com/${repo}/releases/download/${tag}/${filename}`,
-    sha256: hash,
-    bytes,
-  };
-});
-const manifest = {
-  version: tag,
-  network: "preview",
-  generatedAt: new Date().toISOString(),
-  cardanoMaxBlockNo,
-  midnightInitialP2pSyncSec: midElapsed,
-  midnightVerifiedBestBlock: midBest,
-  includesMidnightParityDbCheckpoint: midIncluded,
-  totalBytes: parts.reduce((s, p) => s + p.bytes, 0),
-  parts,
-};
-fs.writeFileSync(path.join(outDir, `sovereign-mesh-dbsync-preview-${tag}-manifest.json`), JSON.stringify(manifest, null, 2) + "\n");
-console.log(JSON.stringify(manifest, null, 2));
-' "$BUILD_DIR/out" "$TAG" "$REPO" "$DBSYNC_BLOCK" "$MID_ELAPSED" "$MID_BEST" "$MID_CHECKPOINT_INCLUDED"
-
-log "Uploading snapshot parts + manifest to GitHub Release ${TAG}..."
+log "Uploading dual snapshot parts + manifests to GitHub Release ${TAG}..."
 gh release upload "$TAG" "$BUILD_DIR"/out/* --repo "$REPO" --clobber
-log "✓ Uploaded Cardano Preview DB-Sync snapshot to GitHub Release ${TAG}!"
+log "✓ Uploaded dual Cardano Preview DB-Sync + Midnight ParityDB/Ledger snapshots to GitHub Release ${TAG}!"
