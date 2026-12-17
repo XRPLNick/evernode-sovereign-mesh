@@ -189,77 +189,35 @@ jobs:
             '
           rm -rf /tmp/dbsync-extract
 
-          # Build native Ubuntu 20.04 (GLIBC 2.31) portable PostgreSQL 16 + libnss_wrapper inside Evernode Sashimono image
+          # Build natively relocatable PostgreSQL 16.16 (Ubuntu 20.04 GLIBC 2.31, bundled tzdata) + libnss_wrapper inside Evernode Sashimono image
           docker run --rm --user 0:0 --entrypoint /bin/bash \
             -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
             -v "$STAGE:/out" \
             evernode/sashimono:hp.latest-ubt.20.04-njs.20 -c '
               set -euo pipefail
               export DEBIAN_FRONTEND=noninteractive
-              find /lib /usr/lib -maxdepth 3 -name "*.so*" -printf "%f\n" 2>/dev/null | sort -u > /tmp/base-libs.txt
               apt-get update -qq
-              apt-get install -y -qq --no-install-recommends curl gnupg ca-certificates libnss-wrapper openssl >/dev/null
-              curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor -o /usr/share/keyrings/pgdg.gpg
-              echo "deb [signed-by=/usr/share/keyrings/pgdg.gpg] https://apt-archive.postgresql.org/pub/repos/apt focal-pgdg main" > /etc/apt/sources.list.d/pgdg.list
-              apt-get update -qq
-              apt-get install -y -qq --no-install-recommends postgresql-16 postgresql-client-16 >/dev/null
-
-              for b in postgres initdb pg_ctl psql pg_isready pg_dump pg_restore; do
-                cp -L "/usr/lib/postgresql/16/bin/$b" "/out/postgres-16/bin/$b"
-                chmod 0755 "/out/postgres-16/bin/$b"
-              done
-              cp -a /usr/lib/postgresql/16/lib/* /out/postgres-16/lib/
-              cp -a /usr/share/postgresql/16/* /out/postgres-16/share/
-
+              apt-get install -y -qq --no-install-recommends ca-certificates curl build-essential pkg-config libssl-dev zlib1g-dev bison flex libnss-wrapper >/dev/null
+              curl -fsSL "https://ftp.postgresql.org/pub/source/v16.16/postgresql-16.16.tar.gz" -o /tmp/pg.tar.gz
+              echo "3e930f3366f675ab26e873d16201201f8e9b6d9bc13686e4465380271145ea2d  /tmp/pg.tar.gz" | sha256sum -c -
+              mkdir -p /tmp/pg-src && tar -xzf /tmp/pg.tar.gz -C /tmp/pg-src --strip-components=1
+              cd /tmp/pg-src
+              ./configure --prefix=/opt/postgres-16 --with-openssl --with-zlib --without-readline --without-icu CFLAGS="-O2" >/dev/null
+              make -j"$(nproc)" world-bin >/dev/null
+              make install-world-bin >/dev/null
+              rm -rf /opt/postgres-16/include /opt/postgres-16/lib/*.a /opt/postgres-16/lib/pgxs
+              strip --strip-unneeded /opt/postgres-16/bin/* /opt/postgres-16/lib/*.so* 2>/dev/null || true
+              mkdir -p /out/postgres-16/syslibs
+              cp -a /opt/postgres-16/. /out/postgres-16/
               NSS_LIB="$(find /usr/lib /lib -name "libnss_wrapper.so*" 2>/dev/null | head -n 1)"
               cp -L "$NSS_LIB" /out/postgres-16/syslibs/libnss_wrapper.so
               chmod 0755 /out/postgres-16/syslibs/libnss_wrapper.so
-
-              # Copy all non-base shared libraries required by postgres binaries & loadable modules (excluding core glibc)
-              {
-                for f in /out/postgres-16/bin/* /out/postgres-16/lib/*.so; do
-                  [ -f "$f" ] && ldd "$f" 2>/dev/null || true
-                done
-              } | awk "{ if (\$3 ~ /^\//) print \$3; else if (\$1 ~ /^\//) print \$1; }" | sort -u | while IFS= read -r lib; do
-                [ -f "$lib" ] || continue
-                base="$(basename "$lib")"
-                case "$base" in
-                  libc.so*|libm.so*|libdl.so*|libpthread.so*|librt.so*|libresolv.so*|ld-linux*|libnss_*|libcrypt.so*|libgcc_s.so*|libstdc++.so*)
-                    continue
-                    ;;
-                esac
-                if ! grep -Fxq "$base" /tmp/base-libs.txt; then
-                  cp -L "$lib" "/out/postgres-16/syslibs/$base"
-                fi
-              done
               chmod -R a+rX /out/postgres-16
               chown -R "${HOST_UID}:${HOST_GID}" /out/postgres-16
             '
 
-          # Wrap postgres binary in-place so initdb (--single) & pg_ctl automatically inject dynamic_library_path
-          mv "$STAGE/postgres-16/bin/postgres" "$STAGE/postgres-16/bin/postgres.real"
-          printf '%s\n' \
-            '#!/bin/sh' \
-            'BDIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"' \
-            'case "${1:-}" in' \
-            '  -V|--version|--help|--describe-config|-C|--boot|--check|--fork*)' \
-            '    exec "$BDIR/postgres.real" "$@"' \
-            '    ;;' \
-            '  --single)' \
-            '    shift' \
-            '    exec "$BDIR/postgres.real" --single -c "dynamic_library_path=$BDIR/../lib:\$libdir" "$@"' \
-            '    ;;' \
-            'esac' \
-            'exec "$BDIR/postgres.real" -c "dynamic_library_path=$BDIR/../lib:\$libdir" "$@"' \
-            > "$STAGE/postgres-16/bin/postgres"
-          chmod 0755 "$STAGE/postgres-16/bin/postgres"
-
           # Top-level portable wrappers with unmapped-UID libnss_wrapper fallback
           for tool in postgres initdb pg_ctl psql pg_isready pg_dump pg_restore; do
-            EXTRA_ARGS=""
-            if [ "$tool" = "initdb" ]; then
-              EXTRA_ARGS='-L "$DIR/postgres-16/share"'
-            fi
             printf '%s\n' \
               '#!/bin/sh' \
               'DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"' \
@@ -271,7 +229,7 @@ jobs:
               '  export NSS_WRAPPER_GROUP="/etc/group"' \
               '  export LD_PRELOAD="$DIR/postgres-16/syslibs/libnss_wrapper.so${LD_PRELOAD:+:$LD_PRELOAD}"' \
               'fi' \
-              "exec \"\$DIR/postgres-16/bin/${tool}\" ${EXTRA_ARGS} \"\$@\"" \
+              "exec \"\$DIR/postgres-16/bin/${tool}\" \"\$@\"" \
               > "$STAGE/$tool"
             chmod 0755 "$STAGE/$tool"
           done
