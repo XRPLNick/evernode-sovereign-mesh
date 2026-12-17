@@ -202,6 +202,7 @@ export async function verifyBitcoinLocal({
   network = "signet",
   requireFullSync = true,
   assumeValid = false,
+  requireHistoricalValidation = false,
 } = {}) {
   const started = Date.now();
   const rpcCall = createBitcoinRpcCaller({ rpcPort, rpcUser, rpcPass });
@@ -233,25 +234,37 @@ export async function verifyBitcoinLocal({
     const snapshotState = csList.find((s) => s?.snapshot_blockhash) || null;
     const bgState = snapshotState ? csList.find((s) => !s?.snapshot_blockhash) || null : null;
     const assumeUtxoActive = Boolean(snapshotState);
+    const historicalValidationPending = csList.length > 1 || csList.some((s) => s?.validated === false);
+    const chainstateValidated = Boolean(
+      csList.length === 1 && csList[0]?.validated === true && !historicalValidationPending
+    );
     const backgroundValidationPct = bgState
       ? Number((Number(bgState.verificationprogress || 0) * 100).toFixed(2))
+      : chainstateValidated
+      ? 100
       : null;
     const verified = Boolean(
       connections >= 1 &&
         headers >= 1 &&
         hashMatches &&
         pow.powValid &&
-        (!requireFullSync || fullySynced)
+        (!requireFullSync || fullySynced) &&
+        (!requireHistoricalValidation || (chainstateValidated && !historicalValidationPending))
     );
+
+    const resolvedProofMethod =
+      assumeUtxoActive && !chainstateValidated
+        ? "bitcoind-v32.1-p2p+assumeutxo+double-sha256-pow"
+        : !assumeValid && chainstateValidated
+        ? "bitcoind-v32.1-p2p+full-sync+assumevalid=0+genesis-validated+double-sha256-pow"
+        : proofMethod;
 
     return {
       chain: "bitcoin",
       network: chainInfo.chain || network,
       verified,
       localDaemon: true,
-      proofMethod: assumeUtxoActive
-        ? "bitcoind-v32.1-p2p+assumeutxo+double-sha256-pow"
-        : proofMethod,
+      proofMethod: resolvedProofMethod,
       daemonSubversion: String(netInfo.subversion || ""),
       protocolVersion: Number(netInfo.protocolversion || 0),
       height: blocks,
@@ -265,10 +278,13 @@ export async function verifyBitcoinLocal({
       pruned: Boolean(chainInfo.pruned),
       assumeUtxoActive,
       chainstatesCount: csList.length || 1,
+      chainstateValidated,
+      historicalValidationPending,
       backgroundValidationPct,
       initialBlockDownload,
       fullySynced,
       requireFullSync: Boolean(requireFullSync),
+      requireHistoricalValidation: Boolean(requireHistoricalValidation),
       assumeValidDisabled: !assumeValid,
       blockSyncPct,
       txVerificationProgressPct,
@@ -284,6 +300,7 @@ export async function verifyBitcoinLocal({
       verified: false,
       proofMethod,
       requireFullSync: Boolean(requireFullSync),
+      requireHistoricalValidation: Boolean(requireHistoricalValidation),
       assumeValidDisabled: !assumeValid,
       error: err.message,
       latencyMs: Date.now() - started,
@@ -987,6 +1004,9 @@ export async function verifyMidnightFinalized({
   requireLocalDaemon = false,
   tryLocalIndexer = true,
   requireLocalIndexer = false,
+  localDbSync = false,
+  requireLocalDbSync = false,
+  dbSyncBlockNo = 0,
   endpoints = [
     "https://midnight.runonevernode.cloud/rpc",
     "wss://rpc.preview.midnight.network",
@@ -998,29 +1018,38 @@ export async function verifyMidnightFinalized({
     ? await probeLocalMidnightIndexer(localIndexerPort)
     : { live: false, indexedHeight: 0, indexedHash: null };
   const localIndexerHealthy = Boolean(idxProbe.live && idxProbe.indexedHeight >= 1);
+  const localDbSyncHealthy = Boolean(localDbSync && Number(dbSyncBlockNo || 0) > 0);
 
   if (tryLocalDaemon && localRpcPort) {
     const localUrl = `http://127.0.0.1:${localRpcPort}`;
     try {
-      const health = await substrateRpc(localUrl, "system_health", [], 3000);
-      const finalizedHash = await substrateRpc(localUrl, "chain_getFinalizedHead", [], 4000);
-      const header = await substrateRpc(localUrl, "chain_getHeader", [finalizedHash], 4000);
+      const health = await substrateRpc(localUrl, "system_health", [], 4000);
+      const finalizedHash = await substrateRpc(localUrl, "chain_getFinalizedHead", [], 5000);
+      const header = await substrateRpc(localUrl, "chain_getHeader", [finalizedHash], 5000);
       const check = verifySubstrateHeaderBlake2b(header, finalizedHash);
       const isDev = String(network || "").toLowerCase() === "dev" || String(network || "").toLowerCase() === "undeployed";
       const peersOk = isDev ? true : Number(health?.peers || 0) >= 1;
       if (check.valid && !health?.isSyncing && peersOk) {
-        const verified = Boolean(!requireLocalIndexer || localIndexerHealthy);
+        const verified = Boolean(
+          (!requireLocalIndexer || localIndexerHealthy) &&
+            (!requireLocalDbSync || localDbSyncHealthy)
+        );
+        const proofMethod = localDbSyncHealthy
+          ? "midnight-node-v2.1.300+cardano-dbsync+indexer-local-sqlite"
+          : localIndexerHealthy
+          ? "midnight-node+indexer-local-grandpa-sqlite"
+          : "midnight-node-local-p2p-grandpa+blake2b256";
         return {
           chain: "midnight",
           network,
           verified,
           localDaemon: true,
           localIndexer: localIndexerHealthy,
+          localDbSync: localDbSyncHealthy,
+          dbSyncBlockNo: Number(dbSyncBlockNo || 0),
           indexedHeight: idxProbe.indexedHeight,
           indexedHash: idxProbe.indexedHash,
-          proofMethod: localIndexerHealthy
-            ? "midnight-node+indexer-local-grandpa-sqlite"
-            : "midnight-node-local-p2p-grandpa+blake2b256",
+          proofMethod,
           height: check.blockNumber,
           finalizedHash: check.computedHash,
           stateRoot: check.stateRoot,
@@ -1028,7 +1057,11 @@ export async function verifyMidnightFinalized({
           p2pPeers: Number(health?.peers || 0),
           quorumSources: 1,
           sourcesQueried: 1,
-          error: verified ? undefined : idxProbe.error || `Local indexer-standalone indexing (${idxProbe.indexedHeight})`,
+          error: verified
+            ? undefined
+            : !localDbSyncHealthy && requireLocalDbSync
+            ? `Local cardano-db-sync catching up (dbSyncBlockNo=${dbSyncBlockNo})`
+            : idxProbe.error || `Local indexer-standalone indexing (${idxProbe.indexedHeight})`,
           latencyMs: Date.now() - started,
           checkedAt: new Date().toISOString(),
         };
@@ -1040,9 +1073,15 @@ export async function verifyMidnightFinalized({
           verified: false,
           localDaemon: true,
           localIndexer: localIndexerHealthy,
+          localDbSync: localDbSyncHealthy,
+          dbSyncBlockNo: Number(dbSyncBlockNo || 0),
+          height: Number(check?.blockNumber || 0),
           indexedHeight: idxProbe.indexedHeight,
-          proofMethod: "midnight-node-local-p2p-grandpa+blake2b256",
-          error: `Local midnight-node syncing=${Boolean(health?.isSyncing)} peers=${Number(health?.peers || 0)}`,
+          p2pPeers: Number(health?.peers || 0),
+          proofMethod: localDbSyncHealthy
+            ? "midnight-node-v2.1.300+cardano-dbsync+indexer-local-sqlite"
+            : "midnight-node-local-p2p-grandpa+blake2b256",
+          error: `Local midnight-node syncing=${Boolean(health?.isSyncing)} peers=${Number(health?.peers || 0)} height=${check?.blockNumber || 0}`,
           latencyMs: Date.now() - started,
           checkedAt: new Date().toISOString(),
         };
@@ -1055,14 +1094,33 @@ export async function verifyMidnightFinalized({
           verified: false,
           localDaemon: true,
           localIndexer: localIndexerHealthy,
+          localDbSync: localDbSyncHealthy,
+          dbSyncBlockNo: Number(dbSyncBlockNo || 0),
           indexedHeight: idxProbe.indexedHeight,
-          proofMethod: "midnight-node-local-p2p-grandpa+blake2b256",
+          proofMethod: "midnight-node-v2.1.300+cardano-dbsync+indexer-local-sqlite",
           error: `Local midnight-node unreachable: ${err.message}`,
           latencyMs: Date.now() - started,
           checkedAt: new Date().toISOString(),
         };
       }
     }
+  }
+
+  if (requireLocalDaemon) {
+    return {
+      chain: "midnight",
+      network,
+      verified: false,
+      localDaemon: false,
+      localIndexer: localIndexerHealthy,
+      localDbSync: localDbSyncHealthy,
+      dbSyncBlockNo: Number(dbSyncBlockNo || 0),
+      indexedHeight: idxProbe.indexedHeight,
+      proofMethod: "midnight-node-v2.1.300+cardano-dbsync+indexer-local-sqlite",
+      error: "Local midnight-node required (remote RPC fallback disabled)",
+      latencyMs: Date.now() - started,
+      checkedAt: new Date().toISOString(),
+    };
   }
 
   if (requireLocalIndexer && !localIndexerHealthy) {

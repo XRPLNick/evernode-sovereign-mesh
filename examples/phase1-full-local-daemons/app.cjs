@@ -28,11 +28,19 @@ function checkActivePhase1Local(verifiedChains) {
   if (missing.length > 0) {
     return { ok: false, error: `quorum_chains_missing:${missing.join(",")}` };
   }
-  if (active.includes("bitcoin") && (c.bitcoin.network !== "main" || !c.bitcoin.fullySynced)) {
-    return {
-      ok: false,
-      error: `bitcoin_mainnet_not_fully_synced(network=${c.bitcoin.network},fullySynced=${c.bitcoin.fullySynced})`,
-    };
+  if (active.includes("bitcoin")) {
+    if (c.bitcoin.network !== "main" || !c.bitcoin.fullySynced) {
+      return {
+        ok: false,
+        error: `bitcoin_mainnet_not_fully_synced(network=${c.bitcoin.network},fullySynced=${c.bitcoin.fullySynced})`,
+      };
+    }
+    if (!c.bitcoin.chainstateValidated || c.bitcoin.historicalValidationPending || !c.bitcoin.assumeValidDisabled) {
+      return {
+        ok: false,
+        error: `bitcoin_historical_genesis_validation_incomplete(validated=${c.bitcoin.chainstateValidated},pending=${c.bitcoin.historicalValidationPending},assumeValidDisabled=${c.bitcoin.assumeValidDisabled})`,
+      };
+    }
   }
   if (active.includes("ethereum") && !c.ethereum.mptProofVerified) {
     return { ok: false, error: "ethereum_helios_mpt_unverified" };
@@ -43,8 +51,11 @@ function checkActivePhase1Local(verifiedChains) {
   if (active.includes("stellar") && !c.stellar.localDaemon) {
     return { ok: false, error: "stellar_local_core_required" };
   }
-  if (active.includes("midnight") && !c.midnight.localIndexer && !c.midnight.localDaemon) {
-    return { ok: false, error: "midnight_local_indexer_or_node_required" };
+  if (active.includes("midnight") && (!c.midnight.localDaemon || !c.midnight.localIndexer || !c.midnight.localDbSync)) {
+    return {
+      ok: false,
+      error: `midnight_full_local_node_dbsync_and_indexer_required(node=${Boolean(c.midnight.localDaemon)},indexer=${Boolean(c.midnight.localIndexer)},dbSync=${Boolean(c.midnight.localDbSync)})`,
+    };
   }
   if (active.includes("xahau") && !c.xahau.localDaemon) {
     return { ok: false, error: "xahau_local_xahaud_required" };
@@ -62,6 +73,8 @@ function summarizePhase1Anchors(verifiedChains) {
       height: Number(c.bitcoin?.height || 0),
       headers: Number(c.bitcoin?.headers || 0),
       fullySynced: Boolean(c.bitcoin?.fullySynced),
+      chainstateValidated: Boolean(c.bitcoin?.chainstateValidated),
+      assumeValidDisabled: Boolean(c.bitcoin?.assumeValidDisabled),
       pruned: Boolean(c.bitcoin?.pruned),
       assumeUtxoActive: Boolean(c.bitcoin?.assumeUtxoActive),
       bestHash: String(c.bitcoin?.bestHash || ""),
@@ -100,6 +113,8 @@ function summarizePhase1Anchors(verifiedChains) {
       network: String(c.midnight?.network || ""),
       localDaemon: Boolean(c.midnight?.localDaemon),
       localIndexer: Boolean(c.midnight?.localIndexer),
+      localDbSync: Boolean(c.midnight?.localDbSync),
+      dbSyncBlockNo: Number(c.midnight?.dbSyncBlockNo || 0),
       indexedHeight: Number(c.midnight?.indexedHeight || 0),
       height: Number(c.midnight?.height || 0),
       finalizedHash: String(c.midnight?.finalizedHash || ""),
@@ -118,7 +133,7 @@ function summarizePhase1Anchors(verifiedChains) {
 
 module.exports = defineMeshApp({
   name: "phase1-local-daemons-validator",
-  version: "3.2.0",
+  version: "3.3.0",
   description:
     "Requires all 6 Phase 1 local L1 daemons (Bitcoin Mainnet pruned, Ethereum Helios, Cardano Relay, Stellar Core, Midnight Indexer/Node, Xahaud) in BFT quorum before attesting or emitting native M-of-N MultiSig settlements",
 

@@ -77,6 +77,9 @@ const BUILTIN_SPECS = [
         powValid: Boolean(c?.powValid),
         pruned: c?.pruned !== undefined ? Boolean(c.pruned) : undefined,
         assumeUtxoActive: c?.assumeUtxoActive !== undefined ? Boolean(c.assumeUtxoActive) : undefined,
+        chainstateValidated: c?.chainstateValidated !== undefined ? Boolean(c.chainstateValidated) : undefined,
+        historicalValidationPending:
+          c?.historicalValidationPending !== undefined ? Boolean(c.historicalValidationPending) : undefined,
         fullySynced: c?.fullySynced !== undefined ? Boolean(c.fullySynced) : undefined,
         assumeValidDisabled: c?.assumeValidDisabled !== undefined ? Boolean(c.assumeValidDisabled) : undefined,
         blockSyncPct: c?.blockSyncPct !== undefined ? Number(c.blockSyncPct) : undefined,
@@ -98,12 +101,16 @@ const BUILTIN_SPECS = [
       const spread = minQuorumWindowSpread(sorted, "headers", required);
       const conflict = hasHeightHashConflict(sorted, "height", "bestHash");
       const ok = spread <= 4 && !conflict && sorted.every((r) => Boolean(r.data.powValid));
+      const chainstateValidatedNodes = reports.filter((r) => Boolean(r.data.chainstateValidated)).length;
+      const assumeValidDisabledNodes = reports.filter((r) => Boolean(r.data.assumeValidDisabled)).length;
       return {
         quorumVerified: ok,
         verifyingNodes: reports.length,
         requiredNodes: required,
         localDaemonNodes: reports.filter((r) => r.data.localDaemon !== false).length,
         fullySyncedNodes: reports.filter((r) => Boolean(r.data.fullySynced)).length,
+        chainstateValidatedNodes,
+        assumeValidDisabledNodes,
         network: sorted[0].data.network || "signet",
         daemonSubversion: sorted[0].data.daemonSubversion || undefined,
         height: Number(sorted[0].data.height || 0),
@@ -111,6 +118,9 @@ const BUILTIN_SPECS = [
         bestHash: String(sorted[0].data.bestHash || ""),
         pruned: sorted[0].data.pruned,
         assumeUtxoActive: sorted[0].data.assumeUtxoActive,
+        chainstateValidated: chainstateValidatedNodes >= required,
+        historicalValidationPending: reports.filter((r) => Boolean(r.data.historicalValidationPending)).length > reports.length - required,
+        assumeValidDisabled: assumeValidDisabledNodes >= required,
         fullySynced: reports.filter((r) => Boolean(r.data.fullySynced)).length >= required,
         spreadHeaders: spread,
         proofMethod: sorted[0].data.proofMethod || "bitcoind-v32.1-p2p+double-sha256-pow",
@@ -344,6 +354,8 @@ const BUILTIN_SPECS = [
         quorumSources: Number(c?.quorumSources || 0),
         localDaemon: Boolean(c?.localDaemon),
         localIndexer: Boolean(c?.localIndexer),
+        localDbSync: Boolean(c?.localDbSync),
+        dbSyncBlockNo: Number(c?.dbSyncBlockNo || 0),
         indexedHeight: Number(c?.indexedHeight || 0),
         indexedHash: c?.indexedHash ? String(c.indexedHash) : undefined,
         proofMethod: String(c?.proofMethod || "substrate-scale-blake2b256-finality"),
@@ -365,14 +377,18 @@ const BUILTIN_SPECS = [
       const conflict = hasHeightHashConflict(sorted, "height", "finalizedHash");
       const localDaemonNodes = reports.filter((r) => Boolean(r.data.localDaemon)).length;
       const localIndexerNodes = reports.filter((r) => Boolean(r.data.localIndexer)).length;
+      const localDbSyncNodes = reports.filter((r) => Boolean(r.data.localDbSync)).length;
       return {
         quorumVerified: spread <= 10 && !conflict,
         verifyingNodes: reports.length,
         requiredNodes: required,
         localDaemonNodes,
         localIndexerNodes,
+        localDbSyncNodes,
         localDaemon: localDaemonNodes >= required,
         localIndexer: localIndexerNodes >= required,
+        localDbSync: localDbSyncNodes >= required,
+        dbSyncBlockNo: Number(sorted[0].data.dbSyncBlockNo || 0),
         network: sorted[0].data.network || "preview",
         height: Number(sorted[0].data.height || 0),
         finalizedHash: String(sorted[0].data.finalizedHash || ""),

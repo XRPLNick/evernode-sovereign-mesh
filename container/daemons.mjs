@@ -179,14 +179,18 @@ export function buildBitcoindDaemonSpec({
   rpcPass,
   network = "signet",
   assumeValid = null,
+  autoAssumeUtxo = false,
   dbcacheMb = null,
+  dbCacheMb = null,
   pruneMb = 550,
   par = null,
   maxConnections = null,
 } = {}) {
   fs.mkdirSync(dataDir, { recursive: true });
   const netNorm = String(network || "signet").trim().toLowerCase();
-  const effectiveDbCache = Number(dbcacheMb || 512);
+  const requestedDbCache = Number(dbCacheMb ?? dbcacheMb ?? 0);
+  const defaultDbCache = netNorm === "mainnet" && !autoAssumeUtxo ? 1536 : 512;
+  const effectiveDbCache = requestedDbCache > 0 ? requestedDbCache : defaultDbCache;
   const effectivePar = Number(par || (netNorm === "mainnet" ? 4 : 2));
   const effectiveMaxConn = Number(maxConnections || (netNorm === "mainnet" ? 16 : 8));
   // On Mainnet default to Bitcoin Core v32.1's compiled-in defaultAssumeValid (#966,143) unless explicitly disabled;
@@ -886,6 +890,8 @@ export function buildMidnightNodeSpec({
       "256",
       "--blocks-pruning",
       "256",
+      "--trie-cache-size",
+      "67108864",
       "--no-prometheus"
     );
   }
@@ -913,6 +919,10 @@ export function buildMidnightNodeSpec({
     TRIE_CACHE_SIZE: "67108864",
     APPEND_ARGS: appendArgs.join(" "),
   };
+  if (effectivePreset === "preview") {
+    env.CARDANO_SECURITY_PARAMETER = "432";
+    env.CARDANO_ACTIVE_SLOTS_COEFF = "0.05";
+  }
   if (effectivePreset !== "dev") {
     env.VALIDATOR = "false";
     env.DB_SYNC_POSTGRES_CONNECTION_STRING = dbSyncPostgresUrl;
@@ -1392,6 +1402,547 @@ export function buildAlgodDaemonSpec({
     cwd: dataDir,
     cfgPath,
     env: { PATH: process.env.PATH, HOME: dataDir },
+    nicePriority: 10,
+  };
+}
+
+export const DEFAULT_DBSYNC_PREVIEW_MANIFEST_URL =
+  "https://github.com/XRPLNick/evernode-sovereign-mesh/releases/download/v3.3.0/sovereign-mesh-dbsync-preview-v3.3.0-manifest.json";
+
+export function readPostgresMasterPid(dbsyncDir) {
+  try {
+    const pidFile = path.join(dbsyncDir, "pgdata", "postmaster.pid");
+    if (!fs.existsSync(pidFile)) return null;
+    const pid = Number(fs.readFileSync(pidFile, "utf8").split("\n")[0].trim());
+    if (!Number.isInteger(pid) || pid <= 0) return null;
+    try {
+      process.kill(pid, 0);
+      return pid;
+    } catch {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Initialize & start a local TLS-enabled PostgreSQL 16 server for Cardano DB-Sync (`cexplorer`).
+ * Uses `ssl=on` (mandatory for midnight-node PgSslMode::Require) and `dynamic_shared_memory_type=mmap`
+ * so parallel queries never exhaust Docker/Sashimono's 64 MB `/dev/shm` limit.
+ */
+export async function ensureLocalPostgresCexplorer({
+  binsDir,
+  dataDir,
+  port = 15432,
+  dbUser = "meshpg",
+  dbPass,
+  dbName = "cexplorer",
+  tuning = "container",
+  log = () => {},
+} = {}) {
+  const pgDataDir = path.join(dataDir, "pgdata");
+  const runDir = path.join(dataDir, "pgrun");
+  const sslDir = path.join(dataDir, "ssl");
+  const logPath = path.join(dataDir, "postgres.log");
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(runDir, { recursive: true });
+  fs.mkdirSync(sslDir, { recursive: true });
+  try {
+    fs.chmodSync(sslDir, 0o700);
+  } catch {
+    // ignore
+  }
+
+  const bin = (name) => {
+    const p = path.join(binsDir, name);
+    if (fs.existsSync(p)) return p;
+    return name;
+  };
+  const baseEnv = {
+    PATH: `${binsDir}:${process.env.PATH || "/usr/local/bin:/usr/bin:/bin"}`,
+    HOME: dataDir,
+    ...DEFAULT_SSL_ENV,
+  };
+
+  const certPath = path.join(sslDir, "server.crt");
+  const keyPath = path.join(sslDir, "server.key");
+  if (!fs.existsSync(certPath) || !fs.existsSync(keyPath)) {
+    const opensslBin = fs.existsSync(path.join(binsDir, "pg-openssl"))
+      ? path.join(binsDir, "pg-openssl")
+      : "openssl";
+    await runStreamingProcess(
+      opensslBin,
+      [
+        "req",
+        "-new",
+        "-x509",
+        "-days",
+        "365",
+        "-nodes",
+        "-out",
+        certPath,
+        "-keyout",
+        keyPath,
+        "-subj",
+        "/CN=127.0.0.1",
+      ],
+      { cwd: sslDir, env: baseEnv, timeout: 30000 }
+    );
+    fs.chmodSync(keyPath, 0o600);
+    fs.chmodSync(certPath, 0o644);
+  }
+
+  if (!fs.existsSync(path.join(pgDataDir, "PG_VERSION"))) {
+    fs.mkdirSync(pgDataDir, { recursive: true });
+    try {
+      fs.chmodSync(pgDataDir, 0o700);
+    } catch {
+      // ignore
+    }
+    const pwFile = path.join(dataDir, `.pgpw-${process.pid}`);
+    fs.writeFileSync(pwFile, `${dbPass}\n`, { mode: 0o600 });
+    try {
+      log("info", `Initializing local PostgreSQL 16 data directory in ${pgDataDir}...`);
+      await runStreamingProcess(
+        bin("initdb"),
+        [
+          "-D",
+          pgDataDir,
+          "--username",
+          dbUser,
+          "--pwfile",
+          pwFile,
+          "--auth-local=trust",
+          "--auth-host=scram-sha-256",
+          "--encoding=UTF8",
+          "--locale=C",
+        ],
+        { cwd: dataDir, env: baseEnv, timeout: 120000 }
+      );
+    } finally {
+      fs.rmSync(pwFile, { force: true });
+    }
+  }
+
+  const fastBuild = tuning === "fast-build";
+  const pgConf = `listen_addresses = '127.0.0.1'
+port = ${port}
+unix_socket_directories = '${runDir}'
+max_connections = 48
+ssl = on
+ssl_cert_file = '${certPath}'
+ssl_key_file = '${keyPath}'
+dynamic_shared_memory_type = mmap
+max_parallel_workers_per_gather = ${fastBuild ? 4 : 0}
+shared_buffers = ${fastBuild ? "4GB" : "256MB"}
+work_mem = ${fastBuild ? "128MB" : "16MB"}
+maintenance_work_mem = ${fastBuild ? "2GB" : "128MB"}
+max_wal_size = ${fastBuild ? "8GB" : "1GB"}
+checkpoint_timeout = ${fastBuild ? "30min" : "10min"}
+fsync = ${fastBuild ? "off" : "on"}
+synchronous_commit = ${fastBuild ? "off" : "on"}
+full_page_writes = ${fastBuild ? "off" : "on"}
+autovacuum = on
+logging_collector = off
+`;
+  const pgHba = `local all all trust
+hostssl all all 127.0.0.1/32 scram-sha-256
+host all all 127.0.0.1/32 scram-sha-256
+`;
+  writeFileIfChanged(path.join(pgDataDir, "postgresql.conf"), pgConf, 0o600);
+  writeFileIfChanged(path.join(pgDataDir, "pg_hba.conf"), pgHba, 0o600);
+
+  if (!readPostgresMasterPid(dataDir)) {
+    fs.rmSync(path.join(pgDataDir, "postmaster.pid"), { force: true });
+    log("info", `Starting local PostgreSQL 16 (127.0.0.1:${port}, ssl=on, dsm=mmap, tuning=${tuning})...`);
+    await runStreamingProcess(
+      bin("pg_ctl"),
+      ["-D", pgDataDir, "-l", logPath, "-w", "-t", "60", "start"],
+      { cwd: dataDir, env: baseEnv, timeout: 90000 }
+    );
+  }
+
+  const psqlEnv = { ...baseEnv, PGPASSWORD: dbPass, PGSSLMODE: "require" };
+  const existsOut = await runStreamingProcess(
+    bin("psql"),
+    [
+      "-h",
+      "127.0.0.1",
+      "-p",
+      String(port),
+      "-U",
+      dbUser,
+      "-d",
+      "postgres",
+      "-tAc",
+      `SELECT 1 FROM pg_database WHERE datname='${dbName.replace(/'/g, "")}'`,
+    ],
+    { cwd: dataDir, env: psqlEnv, timeout: 30000 }
+  );
+  if (existsOut.stdout.trim() !== "1") {
+    log("info", `Creating local PostgreSQL database '${dbName}'...`);
+    await runStreamingProcess(
+      bin("psql"),
+      [
+        "-h",
+        "127.0.0.1",
+        "-p",
+        String(port),
+        "-U",
+        dbUser,
+        "-d",
+        "postgres",
+        "-c",
+        `CREATE DATABASE "${dbName.replace(/"/g, "")}";`,
+      ],
+      { cwd: dataDir, env: psqlEnv, timeout: 30000 }
+    );
+  }
+
+  await runStreamingProcess(
+    bin("psql"),
+    ["-h", "127.0.0.1", "-p", String(port), "-U", dbUser, "-d", dbName, "-tAc", "SELECT 1"],
+    { cwd: dataDir, env: psqlEnv, timeout: 15000 }
+  );
+
+  return {
+    running: true,
+    pid: readPostgresMasterPid(dataDir),
+    port,
+    dbName,
+    dbUser,
+    dsn: `postgres://${encodeURIComponent(dbUser)}:${encodeURIComponent(dbPass)}@127.0.0.1:${port}/${dbName}`,
+  };
+}
+
+export async function stopLocalPostgres({ binsDir, dataDir, log = () => {} } = {}) {
+  const pgDataDir = path.join(dataDir, "pgdata");
+  if (!readPostgresMasterPid(dataDir)) return false;
+  const pgCtl = fs.existsSync(path.join(binsDir, "pg_ctl")) ? path.join(binsDir, "pg_ctl") : "pg_ctl";
+  try {
+    await runStreamingProcess(pgCtl, ["-D", pgDataDir, "-m", "fast", "-w", "-t", "30", "stop"], {
+      cwd: dataDir,
+      env: { PATH: `${binsDir}:${process.env.PATH || "/usr/local/bin:/usr/bin:/bin"}`, HOME: dataDir },
+      timeout: 40000,
+    });
+    log("info", "Stopped local PostgreSQL 16 cleanly");
+    return true;
+  } catch (err) {
+    log("warn", `Failed stopping PostgreSQL cleanly: ${err.message}`);
+    return false;
+  }
+}
+
+export async function queryLocalDbSyncMaxBlock({
+  binsDir,
+  dataDir,
+  port = 15432,
+  dbUser = "meshpg",
+  dbPass,
+  dbName = "cexplorer",
+} = {}) {
+  if (!readPostgresMasterPid(dataDir)) return { ok: false, blockNo: 0 };
+  const psql = fs.existsSync(path.join(binsDir, "psql")) ? path.join(binsDir, "psql") : "psql";
+  try {
+    const res = await runStreamingProcess(
+      psql,
+      [
+        "-h",
+        "127.0.0.1",
+        "-p",
+        String(port),
+        "-U",
+        dbUser,
+        "-d",
+        dbName,
+        "-tAc",
+        "SELECT COALESCE(MAX(block_no), 0) FROM block;",
+      ],
+      {
+        cwd: dataDir,
+        env: {
+          PATH: `${binsDir}:${process.env.PATH || "/usr/local/bin:/usr/bin:/bin"}`,
+          HOME: dataDir,
+          PGPASSWORD: dbPass,
+          PGSSLMODE: "require",
+        },
+        timeout: 10000,
+      }
+    );
+    const blockNo = Number(res.stdout.trim() || 0);
+    return { ok: Number.isFinite(blockNo) && blockNo > 0, blockNo: Number.isFinite(blockNo) ? blockNo : 0 };
+  } catch {
+    return { ok: false, blockNo: 0 };
+  }
+}
+
+/**
+ * Bootstrap local Cardano DB-Sync (`cexplorer` PostgreSQL + `lstate` ledger state + optional Midnight pre-tip paritydb)
+ * from a SHA-256-verified split-chunk release manifest, keeping peak disk usage minimal by cleaning temporary archives
+ * immediately after extraction and restore.
+ */
+export async function bootstrapCardanoDbSyncSnapshot({
+  binsDir,
+  dbsyncDir,
+  pgPort = 15432,
+  dbUser = "meshpg",
+  dbPass,
+  dbName = "cexplorer",
+  manifestUrl = DEFAULT_DBSYNC_PREVIEW_MANIFEST_URL,
+  midnightDataDir = "",
+  downloadFn = downloadStreamToFile,
+  log = () => {},
+} = {}) {
+  fs.mkdirSync(dbsyncDir, { recursive: true });
+  const markerPath = path.join(dbsyncDir, "dbsync-snapshot-bootstrapped.json");
+  if (fs.existsSync(markerPath)) {
+    const cur = await queryLocalDbSyncMaxBlock({ binsDir, dataDir: dbsyncDir, port: pgPort, dbUser, dbPass, dbName });
+    if (cur.ok && cur.blockNo > 1000) {
+      return { alreadyBootstrapped: true, blockNo: cur.blockNo };
+    }
+  }
+
+  if (!manifestUrl) {
+    return { skipped: true, reason: "no_manifest_url" };
+  }
+
+  log("info", `Fetching Cardano DB-Sync snapshot manifest: ${manifestUrl}`);
+  const manifestRes = await fetch(manifestUrl, { signal: AbortSignal.timeout(30000) });
+  if (!manifestRes.ok) {
+    throw new Error(`Failed fetching DB-Sync manifest HTTP ${manifestRes.status}: ${manifestUrl}`);
+  }
+  const manifest = await manifestRes.json();
+  const parts = Array.isArray(manifest?.parts) ? manifest.parts : [];
+  if (parts.length === 0) {
+    throw new Error(`DB-Sync manifest contains no snapshot parts: ${manifestUrl}`);
+  }
+
+  const tmpDir = path.join(dbsyncDir, "tmp-snapshot-parts");
+  const extractDir = path.join(dbsyncDir, "tmp-snapshot-extract");
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+  fs.rmSync(extractDir, { recursive: true, force: true });
+  fs.mkdirSync(tmpDir, { recursive: true });
+  fs.mkdirSync(extractDir, { recursive: true });
+
+  try {
+    const partPaths = [];
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      const dest = path.join(tmpDir, part.filename || `part-${String(i).padStart(2, "0")}`);
+      log("info", `Downloading DB-Sync snapshot part ${i + 1}/${parts.length}: ${part.filename || part.url}`);
+      await downloadFn({
+        url: part.url,
+        destPath: dest,
+        expectedSha256: String(part.sha256 || "").trim().toLowerCase(),
+        timeoutMs: 1800000,
+      });
+      partPaths.push(dest);
+    }
+
+    log("info", `Streaming & extracting ${partPaths.length} verified DB-Sync snapshot part(s) into ${extractDir}...`);
+    await runStreamingProcess(
+      "/bin/sh",
+      ["-c", 'OUT="$1"; shift; cat "$@" | tar -xzf - -C "$OUT"', "_", extractDir, ...partPaths],
+      { cwd: dbsyncDir, env: process.env, timeout: 1800000 }
+    );
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+
+    const dumpPath = path.join(extractDir, "cexplorer.dump");
+    if (!fs.existsSync(dumpPath)) {
+      throw new Error(`Snapshot archive missing cexplorer.dump in ${extractDir}`);
+    }
+
+    const baseEnv = {
+      PATH: `${binsDir}:${process.env.PATH || "/usr/local/bin:/usr/bin:/bin"}`,
+      HOME: dbsyncDir,
+      PGPASSWORD: dbPass,
+      PGSSLMODE: "require",
+      ...DEFAULT_SSL_ENV,
+    };
+    const pgRestore = fs.existsSync(path.join(binsDir, "pg_restore")) ? path.join(binsDir, "pg_restore") : "pg_restore";
+    const psql = fs.existsSync(path.join(binsDir, "psql")) ? path.join(binsDir, "psql") : "psql";
+
+    log("info", `Restoring cexplorer PostgreSQL snapshot via pg_restore (--jobs=2)...`);
+    await runStreamingProcess(
+      pgRestore,
+      [
+        "-h",
+        "127.0.0.1",
+        "-p",
+        String(pgPort),
+        "-U",
+        dbUser,
+        "-d",
+        dbName,
+        "--no-owner",
+        "--no-privileges",
+        "--clean",
+        "--if-exists",
+        "--jobs=2",
+        dumpPath,
+      ],
+      { cwd: dbsyncDir, env: baseEnv, timeout: 3600000 }
+    ).catch(async (err) => {
+      // pg_restore returns non-zero on harmless schema warnings (e.g. DROP IF EXISTS notices); verify block count!
+      const check = await queryLocalDbSyncMaxBlock({ binsDir, dataDir: dbsyncDir, port: pgPort, dbUser, dbPass, dbName });
+      if (check.ok && check.blockNo > 1000) {
+        log("warn", `pg_restore exited with non-fatal warnings (verified block_no=${check.blockNo}): ${err.message.slice(0, 200)}`);
+        return;
+      }
+      throw err;
+    });
+    fs.rmSync(dumpPath, { force: true });
+
+    // Place matching cardano-db-sync ledger state files (`lstate/`)
+    const srcLstate = path.join(extractDir, "lstate");
+    const dstLstate = path.join(dbsyncDir, "lstate");
+    if (fs.existsSync(srcLstate)) {
+      fs.rmSync(dstLstate, { recursive: true, force: true });
+      fs.renameSync(srcLstate, dstLstate);
+    }
+
+    // Place optional pre-tip Midnight ParityDB checkpoint (leaves final blocks for live P2P + local db-sync verification)
+    const srcMidnight = path.join(extractDir, "midnight-paritydb");
+    if (midnightDataDir && fs.existsSync(srcMidnight) && !fs.existsSync(path.join(midnightDataDir, "chains"))) {
+      fs.mkdirSync(midnightDataDir, { recursive: true });
+      fs.cpSync(srcMidnight, midnightDataDir, { recursive: true });
+      log("info", `Staged optional pre-tip Midnight ParityDB checkpoint into ${midnightDataDir}`);
+    }
+
+    // Apply Midnight's recommended planner tuning on hot cardano-db-sync tables
+    const tuneSql = [
+      "ALTER TABLE IF EXISTS block SET (autovacuum_analyze_scale_factor = 0.01);",
+      "ALTER TABLE IF EXISTS tx SET (autovacuum_analyze_scale_factor = 0.01);",
+      "ALTER TABLE IF EXISTS tx_out SET (autovacuum_analyze_scale_factor = 0.01);",
+      "ALTER TABLE IF EXISTS tx_in SET (autovacuum_analyze_scale_factor = 0.01);",
+      "ALTER TABLE IF EXISTS ma_tx_out SET (autovacuum_analyze_scale_factor = 0.01);",
+      "ALTER TABLE IF EXISTS datum SET (autovacuum_analyze_scale_factor = 0.01);",
+      "ANALYZE;",
+    ].join(" ");
+    await runStreamingProcess(
+      psql,
+      ["-h", "127.0.0.1", "-p", String(pgPort), "-U", dbUser, "-d", dbName, "-c", tuneSql],
+      { cwd: dbsyncDir, env: baseEnv, timeout: 600000 }
+    );
+
+    const check = await queryLocalDbSyncMaxBlock({ binsDir, dataDir: dbsyncDir, port: pgPort, dbUser, dbPass, dbName });
+    writeFileIfChanged(
+      markerPath,
+      JSON.stringify(
+        {
+          bootstrappedAt: new Date().toISOString(),
+          manifestUrl,
+          cardanoMaxBlockNo: check.blockNo,
+          manifestVersion: manifest.version || "v3.3.0",
+        },
+        null,
+        2
+      )
+    );
+    log("info", `Cardano DB-Sync snapshot restored cleanly (cexplorer max block_no=${check.blockNo})`);
+    return { restored: true, blockNo: check.blockNo };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(extractDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Phase 1.5C — Cardano DB-Sync (`cardano-db-sync 13.8.0.0`) feeding local PostgreSQL `cexplorer`
+ * directly from local `cardano-node 11.1.3`'s Unix domain socket.
+ */
+export function buildCardanoDbSyncSpec({
+  binPath,
+  schemaDir = "",
+  cardanoConfigPath,
+  socketPath,
+  dbsyncDir,
+  pgPort = 15432,
+  dbUser = "meshpg",
+  dbPass,
+  dbName = "cexplorer",
+  network = "preview",
+  rtsMaxHeap = "640m",
+  rtsCores = 2,
+} = {}) {
+  fs.mkdirSync(dbsyncDir, { recursive: true });
+  const lstateDir = path.join(dbsyncDir, "lstate");
+  fs.mkdirSync(lstateDir, { recursive: true });
+
+  let resolvedSchemaDir = schemaDir;
+  if (!resolvedSchemaDir || !fs.existsSync(resolvedSchemaDir)) {
+    for (const cand of [
+      path.join(path.dirname(binPath || ""), "cardano-dbsync-schema"),
+      "/contract/sovereign-mesh/bin/cardano-dbsync-schema",
+    ]) {
+      if (cand && fs.existsSync(cand)) {
+        resolvedSchemaDir = cand;
+        break;
+      }
+    }
+  }
+
+  const netCap = String(network || "preview").trim().toLowerCase();
+  const networkName = netCap === "mainnet" ? "Mainnet" : netCap === "preprod" ? "Preprod" : "Preview";
+  const cfgPath = path.join(dbsyncDir, "db-sync-config.json");
+  const dbSyncCfg = {
+    NetworkName: networkName,
+    EnableLogging: true,
+    EnableLogMetrics: false,
+    NodeConfigFile: cardanoConfigPath,
+    minSeverity: "Info",
+    TurnOnLogMetrics: false,
+    TurnOnLogging: true,
+    defaultBackends: ["KatipBK"],
+    defaultScribes: [["StdoutSK", "stdout"]],
+    setupBackends: ["KatipBK"],
+    setupScribes: [
+      {
+        scFormat: "ScText",
+        scKind: "StdoutSK",
+        scName: "stdout",
+        scRotation: null,
+      },
+    ],
+    options: {
+      mapBackends: {},
+      mapSubtrace: {},
+    },
+  };
+  writeFileIfChanged(cfgPath, JSON.stringify(dbSyncCfg, null, 2));
+
+  const pgpassPath = path.join(dbsyncDir, "pgpass");
+  writeFileIfChanged(pgpassPath, `127.0.0.1:${pgPort}:${dbName}:${dbUser}:${dbPass}\n`, 0o600);
+
+  return {
+    cmd: binPath,
+    args: [
+      "+RTS",
+      `-N${Math.max(1, Number(rtsCores || 2))}`,
+      "-I0",
+      "-A16m",
+      `-M${rtsMaxHeap}`,
+      "-RTS",
+      "--config",
+      cfgPath,
+      "--socket-path",
+      socketPath,
+      "--state-dir",
+      lstateDir,
+      "--schema-dir",
+      resolvedSchemaDir,
+    ],
+    cwd: dbsyncDir,
+    cfgPath,
+    pgpassPath,
+    env: {
+      PATH: process.env.PATH,
+      HOME: dbsyncDir,
+      PGPASSFILE: pgpassPath,
+      PGSSLMODE: "require",
+      ...DEFAULT_SSL_ENV,
+    },
     nicePriority: 10,
   };
 }

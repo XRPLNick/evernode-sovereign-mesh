@@ -1,6 +1,6 @@
 {
   "name": "phase1-full-local-daemons",
-  "version": "3.2.0",
+  "version": "3.3.0",
   "chains": [
     "bitcoin",
     "ethereum",
@@ -18,9 +18,10 @@
     "bitcoin": {
       "network": "mainnet",
       "requireFullSync": true,
-      "assumeValid": true,
-      "autoAssumeUtxo": true,
-      "deleteAssumeUtxoAfterLoad": true
+      "assumeValid": false,
+      "autoAssumeUtxo": false,
+      "requireHistoricalValidation": true,
+      "dbCacheMb": 1536
     },
     "ethereum": {
       "network": "mainnet"
@@ -40,8 +41,12 @@
     },
     "midnight": {
       "network": "preview",
+      "localDaemon": true,
+      "requireLocalDaemon": true,
       "localIndexer": true,
-      "requireLocalIndexer": true
+      "requireLocalIndexer": true,
+      "localDbSync": true,
+      "requireLocalDbSync": true
     },
     "xahau": {
       "network": "mainnet",
@@ -53,7 +58,7 @@
     "mode": "public",
     "pinnedHosts": [],
     "minRamMb": 12000,
-    "minDiskMb": 70000,
+    "minDiskMb": 105000,
     "minReputation": 100,
     "maxFeeEvr": 0.03,
     "distinctIpPreferred": true,

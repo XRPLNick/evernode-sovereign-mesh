@@ -31,11 +31,15 @@ import {
   resolveVerifiedEthereumCheckpoint,
   selectHealthyExecutionRpc,
 } from "../adapters/ethereum.mjs";
+import { ensurePhase1PacksForConfig } from "./bootstrap-bundle-daemon.mjs";
 import {
+  DEFAULT_DBSYNC_PREVIEW_MANIFEST_URL,
   bootstrapBitcoinMainnetAssumeUtxo,
+  bootstrapCardanoDbSyncSnapshot,
   bootstrapCardanoMithrilDb,
   buildAlgodDaemonSpec,
   buildBitcoindDaemonSpec,
+  buildCardanoDbSyncSpec,
   buildCardanoRelaySpec,
   buildDogecoindDaemonSpec,
   buildLitecoindDaemonSpec,
@@ -45,6 +49,10 @@ import {
   buildStellarCoreWatcherSpec,
   buildXahaudDaemonSpec,
   ensureCardanoEnvConfigs,
+  ensureLocalPostgresCexplorer,
+  queryLocalDbSyncMaxBlock,
+  readPostgresMasterPid,
+  stopLocalPostgres,
 } from "./daemons.mjs";
 import {
   DEFAULT_MESH_CONFIG,
@@ -83,6 +91,7 @@ const BITCOIN_DATA_DIR = path.join(MESH_DIR, "bitcoin");
 const HELIOS_DATA_DIR = path.join(MESH_DIR, "helios");
 const MITHRIL_DATA_DIR = path.join(MESH_DIR, "mithril");
 const CARDANO_DATA_DIR = path.join(MESH_DIR, "cardano");
+const CARDANO_DBSYNC_DIR = path.join(MESH_DIR, "cardano-dbsync");
 const STELLAR_DATA_DIR = path.join(MESH_DIR, "stellar");
 const XAHAU_DATA_DIR = path.join(MESH_DIR, "xahau");
 const MIDNIGHT_DATA_DIR = path.join(MESH_DIR, "midnight");
@@ -138,6 +147,9 @@ const STELLAR_CORE_HTTP_PORT = Number(process.env.STELLAR_CORE_HTTP_PORT || 1162
 const XAHAUD_RPC_PORT = Number(process.env.XAHAUD_RPC_PORT || 16005);
 const MIDNIGHT_NODE_RPC_PORT = Number(process.env.MIDNIGHT_NODE_RPC_PORT || 19944);
 const MIDNIGHT_INDEXER_PORT = Number(process.env.MIDNIGHT_INDEXER_PORT || 18088);
+const POSTGRES_PORT = Number(process.env.CARDANO_DBSYNC_PG_PORT || 15432);
+const POSTGRES_DB_USER = "meshpg";
+const POSTGRES_DB_NAME = "cexplorer";
 const RIPPLED_RPC_PORT = Number(process.env.RIPPLED_RPC_PORT || 15005);
 const LITECOIN_RPC_PORT = Number(process.env.LITECOIN_RPC_PORT || 19332);
 const DOGECOIN_RPC_PORT = Number(process.env.DOGECOIN_RPC_PORT || 22555);
@@ -677,6 +689,8 @@ async function main() {
   const ltcRpcPass = getOrCreateSecret("litecoin_rpc_pass");
   const dogeRpcPass = getOrCreateSecret("dogecoin_rpc_pass");
   const algodToken = getOrCreateSecret("algod_api_token");
+  const pgPass = getOrCreateSecret("cardano_dbsync_pg_pass");
+  const BINS_DIR = path.join(CONTRACT_DIR, "sovereign-mesh", "bin");
   const bootTime = Date.now();
   let shuttingDown = false;
 
@@ -690,17 +704,26 @@ async function main() {
   });
 
   const getBitcoinNetwork = () =>
-    String(process.env.BITCOIN_NETWORK || meshConfig?.deployment?.bitcoinNetwork || "signet").trim().toLowerCase();
+    String(
+      meshConfig?.chainOptions?.bitcoin?.network ||
+        meshConfig?.deployment?.bitcoinNetwork ||
+        process.env.BITCOIN_NETWORK ||
+        "signet"
+    )
+      .trim()
+      .toLowerCase();
   const getBitcoinRequireFullSync = () =>
-    process.env.BITCOIN_REQUIRE_FULL_SYNC !== undefined
+    typeof meshConfig?.chainOptions?.bitcoin?.requireFullSync === "boolean"
+      ? meshConfig.chainOptions.bitcoin.requireFullSync
+      : process.env.BITCOIN_REQUIRE_FULL_SYNC !== undefined
       ? String(process.env.BITCOIN_REQUIRE_FULL_SYNC).trim().toLowerCase() !== "false"
-      : meshConfig?.chainOptions?.bitcoin?.requireFullSync !== false;
+      : true;
   const getBitcoinAssumeValid = () => {
-    if (process.env.BITCOIN_ASSUME_VALID !== undefined && process.env.BITCOIN_ASSUME_VALID !== "") {
-      return String(process.env.BITCOIN_ASSUME_VALID).trim().toLowerCase() === "true";
-    }
     if (typeof meshConfig?.chainOptions?.bitcoin?.assumeValid === "boolean") {
       return meshConfig.chainOptions.bitcoin.assumeValid;
+    }
+    if (process.env.BITCOIN_ASSUME_VALID !== undefined && process.env.BITCOIN_ASSUME_VALID !== "") {
+      return String(process.env.BITCOIN_ASSUME_VALID).trim().toLowerCase() === "true";
     }
     return getBitcoinNetwork() === "mainnet";
   };
@@ -708,7 +731,7 @@ async function main() {
   let validatorPaused = false;
   const lifecycleNonces = new Set();
 
-  // 1. Selective Bitcoin Core v32.1 P2P validating node (Signet, Testnet4, or Mainnet pruned + AssumeUTXO)
+  // 1. Selective Bitcoin Core v32.1 P2P validating node (Signet, Testnet4, or Mainnet pruned)
   const bitcoindProc = new ManagedProcess("bitcoind", () => {
     if (!meshConfig.chains.includes("bitcoin")) return null;
     const bitcoindBin = resolveMeshBinary("bitcoind");
@@ -716,6 +739,7 @@ async function main() {
       log("warn", "bitcoind binary not found; skipping local bitcoind");
       return null;
     }
+    const btcOpts = meshConfig?.chainOptions?.bitcoin || {};
     return buildBitcoindDaemonSpec({
       binPath: bitcoindBin,
       dataDir: BITCOIN_DATA_DIR,
@@ -723,6 +747,8 @@ async function main() {
       rpcPass: btcRpcPass,
       network: getBitcoinNetwork(),
       assumeValid: getBitcoinAssumeValid(),
+      autoAssumeUtxo: Boolean(btcOpts.autoAssumeUtxo),
+      dbCacheMb: btcOpts.dbCacheMb,
     });
   });
 
@@ -800,19 +826,69 @@ async function main() {
     }
   }
 
+  const isMidnightLocalDbSyncWanted = () => {
+    if (!meshConfig.chains.includes("midnight")) return false;
+    const mo = meshConfig?.chainOptions?.midnight || {};
+    if (mo.localDaemon === false) return false;
+    const midNet = String(mo.network || "preview").trim().toLowerCase();
+    if (["dev", "local", "undeployed"].includes(midNet)) return false;
+    if (String(process.env.MIDNIGHT_DB_SYNC_URL || mo.dbSyncPostgresUrl || "").trim()) return false;
+    return mo.localDbSync === true || mo.localDaemon === true;
+  };
+
+  const getEffectiveMidnightDbSyncUrl = () => {
+    const explicit = String(
+      process.env.MIDNIGHT_DB_SYNC_URL || meshConfig?.chainOptions?.midnight?.dbSyncPostgresUrl || ""
+    ).trim();
+    if (explicit) return explicit;
+    if (isMidnightLocalDbSyncWanted()) {
+      return `postgres://${encodeURIComponent(POSTGRES_DB_USER)}:${encodeURIComponent(pgPass)}@127.0.0.1:${POSTGRES_PORT}/${POSTGRES_DB_NAME}`;
+    }
+    return "";
+  };
+
   // Optional Phase 1 & Phase 2 local L1 daemons (launched ONLY when chain is enabled AND binary is present)
   const cardanoRelayProc = new ManagedProcess("cardano-node", () => {
-    if (!meshConfig.chains.includes("cardano") || meshConfig.chainOptions?.cardano?.mode !== "relay") return null;
+    const wantForCardano = meshConfig.chains.includes("cardano") && meshConfig.chainOptions?.cardano?.mode === "relay";
+    const wantForMidnight = isMidnightLocalDbSyncWanted();
+    if (!wantForCardano && !wantForMidnight) return null;
     const bin = resolveMeshBinary("cardano-node");
     if (!bin) {
       return { skipReason: "cardano-node binary not present" };
     }
-    const cardanoNet = String(meshConfig.chainOptions?.cardano?.network || "preview").trim().toLowerCase();
+    const cardanoNet = String(
+      meshConfig.chainOptions?.cardano?.network || meshConfig.chainOptions?.midnight?.network || "preview"
+    )
+      .trim()
+      .toLowerCase();
     return buildCardanoRelaySpec({
       binPath: bin,
       dataDir: CARDANO_DATA_DIR,
       network: cardanoNet,
       port: Number(process.env.CARDANO_RELAY_PORT || 3001),
+      rtsMaxHeap: wantForMidnight ? "1536m" : "1792m",
+    });
+  });
+
+  const cardanoDbSyncProc = new ManagedProcess("cardano-db-sync", () => {
+    if (!isMidnightLocalDbSyncWanted()) return null;
+    const bin = resolveMeshBinary("cardano-db-sync");
+    if (!bin) return { skipReason: "cardano-db-sync binary not present" };
+    const cardanoNet = String(
+      meshConfig.chainOptions?.cardano?.network || meshConfig.chainOptions?.midnight?.network || "preview"
+    )
+      .trim()
+      .toLowerCase();
+    return buildCardanoDbSyncSpec({
+      binPath: bin,
+      cardanoConfigPath: path.join(CARDANO_DATA_DIR, "config", "config.json"),
+      socketPath: path.join(CARDANO_DATA_DIR, "node.socket"),
+      dbsyncDir: CARDANO_DBSYNC_DIR,
+      pgPort: POSTGRES_PORT,
+      dbUser: POSTGRES_DB_USER,
+      dbPass: pgPass,
+      dbName: POSTGRES_DB_NAME,
+      network: cardanoNet,
     });
   });
 
@@ -845,9 +921,7 @@ async function main() {
       const bin = resolveMeshBinary("midnight-node");
       if (!bin) return null;
       const midNet = String(meshConfig.chainOptions?.midnight?.network || "preview").trim().toLowerCase();
-      const dbSyncUrl = String(
-        process.env.MIDNIGHT_DB_SYNC_URL || meshConfig.chainOptions?.midnight?.dbSyncPostgresUrl || ""
-      ).trim();
+      const dbSyncUrl = getEffectiveMidnightDbSyncUrl();
       return buildMidnightNodeSpec({
         binPath: bin,
         dataDir: MIDNIGHT_DATA_DIR,
@@ -861,9 +935,7 @@ async function main() {
       const bin = resolveMeshBinary("indexer-standalone");
       if (!bin) return null;
       const midNet = String(meshConfig.chainOptions?.midnight?.network || "preview").trim().toLowerCase();
-      const dbSyncUrl = String(
-        process.env.MIDNIGHT_DB_SYNC_URL || meshConfig.chainOptions?.midnight?.dbSyncPostgresUrl || ""
-      ).trim();
+      const dbSyncUrl = getEffectiveMidnightDbSyncUrl();
       const localNodeWillRun =
         meshConfig.chainOptions?.midnight?.localDaemon !== false &&
         Boolean(resolveMeshBinary("midnight-node")) &&
@@ -942,8 +1014,10 @@ async function main() {
   const bootstrapProgress = {
     bitcoinAssumeUtxo: { status: "idle" },
     cardanoMithrilDb: { status: "idle" },
+    cardanoDbSync: { status: "idle" },
   };
   let heavyBootstrapRunning = false;
+  let latestDbSyncStatus = { ok: false, blockNo: 0 };
 
   const isBitcoinAssumeUtxoEnabled = () => {
     const btcOpts = meshConfig?.chainOptions?.bitcoin || {};
@@ -1027,9 +1101,14 @@ async function main() {
 
       // 4. Bootstrap Cardano Mithril DB (+ ancillary ledger state) and launch cardano-node relay
       const cardanoOpts = meshConfig?.chainOptions?.cardano || {};
-      const wantCardanoRelay = enabled.includes("cardano") && cardanoOpts.mode === "relay";
+      const wantLocalDbSync = isMidnightLocalDbSyncWanted();
+      const wantCardanoRelay = (enabled.includes("cardano") && cardanoOpts.mode === "relay") || wantLocalDbSync;
       if (wantCardanoRelay && !shuttingDown) {
-        const cardanoNet = String(cardanoOpts.network || "preview").trim().toLowerCase();
+        const cardanoNet = String(
+          cardanoOpts.network || meshConfig?.chainOptions?.midnight?.network || "preview"
+        )
+          .trim()
+          .toLowerCase();
         bootstrapProgress.cardanoMithrilDb = {
           status: "configuring",
           network: cardanoNet,
@@ -1056,7 +1135,7 @@ async function main() {
             network: cardanoNet,
             updatedAt: new Date().toISOString(),
           };
-          if (!shuttingDown && meshConfig.chains.includes("cardano")) {
+          if (!shuttingDown && (meshConfig.chains.includes("cardano") || isMidnightLocalDbSyncWanted())) {
             cardanoRelayProc.start();
           }
         } catch (err) {
@@ -1067,6 +1146,114 @@ async function main() {
             updatedAt: new Date().toISOString(),
           };
           log("warn", `Cardano ${cardanoNet} relay bootstrap failed: ${err.message}`);
+        }
+      }
+
+      // 5. Bootstrap local PostgreSQL 16 + cardano-db-sync 13.8.0.0 -> local P2P midnight-node -> loopback indexer-standalone
+      if (wantLocalDbSync && !shuttingDown && meshConfig.chains.includes("midnight")) {
+        const midOpts = meshConfig?.chainOptions?.midnight || {};
+        const cardanoSocket = path.join(CARDANO_DATA_DIR, "node.socket");
+        bootstrapProgress.cardanoDbSync = { status: "waiting_for_cardano_socket", updatedAt: new Date().toISOString() };
+        try {
+          const sockDeadline = Date.now() + 600000;
+          while (!shuttingDown && meshConfig.chains.includes("midnight") && Date.now() < sockDeadline) {
+            if (fs.existsSync(cardanoSocket)) break;
+            await new Promise((r) => setTimeout(r, 3000));
+          }
+          if (!fs.existsSync(cardanoSocket)) {
+            throw new Error(`Timed out waiting for local cardano-node socket at ${cardanoSocket}`);
+          }
+
+          bootstrapProgress.cardanoDbSync = { status: "starting_postgres", updatedAt: new Date().toISOString() };
+          await ensureLocalPostgresCexplorer({
+            binsDir: BINS_DIR,
+            dataDir: CARDANO_DBSYNC_DIR,
+            port: POSTGRES_PORT,
+            dbUser: POSTGRES_DB_USER,
+            dbPass: pgPass,
+            dbName: POSTGRES_DB_NAME,
+            tuning: "container",
+            log,
+          });
+
+          const manifestUrl = String(
+            midOpts.dbsyncManifestUrl || process.env.MIDNIGHT_DBSYNC_MANIFEST_URL || DEFAULT_DBSYNC_PREVIEW_MANIFEST_URL
+          ).trim();
+          if (manifestUrl) {
+            bootstrapProgress.cardanoDbSync = { status: "restoring_snapshot", manifestUrl, updatedAt: new Date().toISOString() };
+            await bootstrapCardanoDbSyncSnapshot({
+              binsDir: BINS_DIR,
+              dbsyncDir: CARDANO_DBSYNC_DIR,
+              pgPort: POSTGRES_PORT,
+              dbUser: POSTGRES_DB_USER,
+              dbPass: pgPass,
+              dbName: POSTGRES_DB_NAME,
+              manifestUrl,
+              midnightDataDir: MIDNIGHT_DATA_DIR,
+              log,
+            });
+          }
+
+          bootstrapProgress.cardanoDbSync = { status: "syncing_cardano_db_sync", updatedAt: new Date().toISOString() };
+          cardanoDbSyncProc.start();
+
+          // Wait for cardano-db-sync to confirm block rows in cexplorer before launching midnight-node
+          const dbDeadline = Date.now() + 1800000;
+          while (!shuttingDown && meshConfig.chains.includes("midnight") && Date.now() < dbDeadline) {
+            const cur = await queryLocalDbSyncMaxBlock({
+              binsDir: BINS_DIR,
+              dataDir: CARDANO_DBSYNC_DIR,
+              port: POSTGRES_PORT,
+              dbUser: POSTGRES_DB_USER,
+              dbPass: pgPass,
+              dbName: POSTGRES_DB_NAME,
+            });
+            latestDbSyncStatus = cur;
+            const cardanoTip = Number(latestLocalChains?.chains?.cardano?.relayBlock || 0);
+            bootstrapProgress.cardanoDbSync = {
+              status: "syncing_cardano_db_sync",
+              dbSyncBlockNo: cur.blockNo,
+              cardanoTipBlock: cardanoTip,
+              updatedAt: new Date().toISOString(),
+            };
+            if (cur.ok && cur.blockNo > 0 && (cardanoTip === 0 || cardanoTip - cur.blockNo <= 120)) {
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 8000));
+          }
+
+          bootstrapProgress.cardanoDbSync = {
+            status: "complete",
+            dbSyncBlockNo: latestDbSyncStatus.blockNo,
+            updatedAt: new Date().toISOString(),
+          };
+
+          if (!shuttingDown && meshConfig.chains.includes("midnight")) {
+            optionalDaemons.midnight.start();
+            // Wait up to 90s for local midnight-node RPC before launching loopback indexer-standalone
+            const midDeadline = Date.now() + 90000;
+            while (!shuttingDown && meshConfig.chains.includes("midnight") && Date.now() < midDeadline) {
+              try {
+                const hr = await fetch(`http://127.0.0.1:${MIDNIGHT_NODE_RPC_PORT}/health`, {
+                  signal: AbortSignal.timeout(2500),
+                });
+                if (hr.ok || hr.status === 503) break;
+              } catch {
+                // starting up
+              }
+              await new Promise((r) => setTimeout(r, 3000));
+            }
+            if (!shuttingDown && meshConfig.chains.includes("midnight") && meshConfig.chainOptions?.midnight?.localIndexer !== false) {
+              optionalDaemons.midnightIndexer.start();
+            }
+          }
+        } catch (err) {
+          bootstrapProgress.cardanoDbSync = {
+            status: "error",
+            error: err.message,
+            updatedAt: new Date().toISOString(),
+          };
+          log("warn", `Local Cardano DB-Sync + Midnight bootstrap failed: ${err.message}`);
         }
       }
     } finally {
@@ -1091,8 +1278,18 @@ async function main() {
       await heliosProc.stop("SIGTERM", 8000);
     }
 
-    if (!meshConfig.chains.includes("cardano") || meshConfig.chainOptions?.cardano?.mode !== "relay") {
+    const wantCardanoNeeded =
+      (meshConfig.chains.includes("cardano") && meshConfig.chainOptions?.cardano?.mode === "relay") ||
+      isMidnightLocalDbSyncWanted();
+    if (!wantCardanoNeeded) {
       await cardanoRelayProc.stop("SIGTERM", 10000);
+    }
+
+    const wantMidnightDbSync = isMidnightLocalDbSyncWanted();
+    if (!wantMidnightDbSync) {
+      await cardanoDbSyncProc.stop("SIGTERM", 10000);
+      await stopLocalPostgres({ binsDir: BINS_DIR, dataDir: CARDANO_DBSYNC_DIR, log });
+      latestDbSyncStatus = { ok: false, blockNo: 0 };
     }
 
     const deferStellarToBootstrap = EXTERNAL_HPCORE || isBitcoinAssumeUtxoEnabled();
@@ -1101,6 +1298,8 @@ async function main() {
       if (meshConfig.chains.includes(chainId)) {
         if (key === "stellar" && deferStellarToBootstrap) {
           log("info", "[stellar-core] deferred to sequential Phase 1 bootstrap pipeline (starts after Bitcoin AssumeUTXO)");
+        } else if ((key === "midnight" || key === "midnightIndexer") && wantMidnightDbSync) {
+          log("info", `[${key}] deferred to sequential Cardano DB-Sync -> midnight-node -> indexer pipeline`);
         } else {
           proc.start();
         }
@@ -1183,6 +1382,16 @@ async function main() {
 
       const cardanoOpts = meshConfig?.chainOptions?.cardano || {};
       const midnightOpts = meshConfig?.chainOptions?.midnight || {};
+      if (isMidnightLocalDbSyncWanted() && readPostgresMasterPid(CARDANO_DBSYNC_DIR)) {
+        latestDbSyncStatus = await queryLocalDbSyncMaxBlock({
+          binsDir: BINS_DIR,
+          dataDir: CARDANO_DBSYNC_DIR,
+          port: POSTGRES_PORT,
+          dbUser: POSTGRES_DB_USER,
+          dbPass: pgPass,
+          dbName: POSTGRES_DB_NAME,
+        });
+      }
       const result = await runSelectedChainVerifiers(enabled, {
         bitcoin: {
           rpcPort: BITCOIN_RPC_PORT,
@@ -1191,6 +1400,7 @@ async function main() {
           network: getBitcoinNetwork(),
           requireFullSync: getBitcoinRequireFullSync(),
           assumeValid: getBitcoinAssumeValid(),
+          requireHistoricalValidation: Boolean(meshConfig?.chainOptions?.bitcoin?.requireHistoricalValidation),
         },
         ethereum: {
           rpcPort: HELIOS_RPC_PORT,
@@ -1220,6 +1430,9 @@ async function main() {
           network: String(midnightOpts.network || "preview"),
           requireLocalDaemon: Boolean(midnightOpts.requireLocalDaemon),
           requireLocalIndexer: Boolean(midnightOpts.requireLocalIndexer),
+          localDbSync: Boolean(latestDbSyncStatus.ok && cardanoDbSyncProc.summary().running),
+          requireLocalDbSync: Boolean(midnightOpts.requireLocalDbSync),
+          dbSyncBlockNo: Number(latestDbSyncStatus.blockNo || 0),
         },
         xahau: {
           localRpcPort: XAHAUD_RPC_PORT,
@@ -1380,6 +1593,8 @@ async function main() {
         stellarCore: optionalDaemons.stellar.summary().pid,
         xahaud: optionalDaemons.xahau.summary().pid,
         cardanoNode: cardanoRelayProc.summary().pid,
+        cardanoDbSync: cardanoDbSyncProc.summary().pid,
+        postgres: readPostgresMasterPid(CARDANO_DBSYNC_DIR),
         midnightNode: optionalDaemons.midnight.summary().pid,
         midnightIndexer: optionalDaemons.midnightIndexer.summary().pid,
       },
@@ -1388,6 +1603,7 @@ async function main() {
         helios: HELIOS_DATA_DIR,
         mithril: MITHRIL_DATA_DIR,
         cardano: CARDANO_DATA_DIR,
+        cardanoDbSync: CARDANO_DBSYNC_DIR,
         stellar: STELLAR_DATA_DIR,
         xahau: XAHAU_DATA_DIR,
         midnight: MIDNIGHT_DATA_DIR,
@@ -1422,7 +1638,7 @@ async function main() {
 
     return {
       service: "evernode-sovereign-mesh",
-      version: "3.2.0",
+      version: "3.3.0",
       externalHpcore: EXTERNAL_HPCORE,
       nodeLabel: NODE_LABEL,
       nodePublicKey,
@@ -1465,9 +1681,16 @@ async function main() {
           ? { ...heliosProc.summary(), checkpoint: heliosCheckpointMeta }
           : { enabled: false, running: false },
         cardanoNode:
-          meshConfig.chains.includes("cardano") && meshConfig.chainOptions?.cardano?.mode === "relay"
+          (meshConfig.chains.includes("cardano") && meshConfig.chainOptions?.cardano?.mode === "relay") ||
+          isMidnightLocalDbSyncWanted()
             ? cardanoRelayProc.summary()
             : { enabled: false, running: false },
+        cardanoDbSync: isMidnightLocalDbSyncWanted()
+          ? { ...cardanoDbSyncProc.summary(), dbSyncBlockNo: Number(latestDbSyncStatus.blockNo || 0) }
+          : { enabled: false, running: false },
+        postgres: isMidnightLocalDbSyncWanted()
+          ? { running: Boolean(readPostgresMasterPid(CARDANO_DBSYNC_DIR)), pid: readPostgresMasterPid(CARDANO_DBSYNC_DIR) }
+          : { enabled: false, running: false },
         stellarCore: meshConfig.chains.includes("stellar") ? optionalDaemons.stellar.summary() : { enabled: false, running: false },
         xahaud: meshConfig.chains.includes("xahau") ? optionalDaemons.xahau.summary() : { enabled: false, running: false },
         midnightNode: meshConfig.chains.includes("midnight") ? optionalDaemons.midnight.summary() : { enabled: false, running: false },
@@ -1841,7 +2064,36 @@ async function main() {
         }
 
         appMeta = loadAppMetadata(meshConfig);
+        try {
+          await ensurePhase1PacksForConfig(meshConfig, { packOverrides: payload.phase1Packs || {} });
+        } catch (err) {
+          log("warn", `Dynamic Phase 1 pack ensure warning: ${err.message}`);
+        }
         await reconcileChainDaemons();
+
+        if (Array.isArray(payload.pruneDisabledDaemons)) {
+          const pruneDirMap = {
+            bitcoin: BITCOIN_DATA_DIR,
+            stellar: STELLAR_DATA_DIR,
+            xahau: XAHAU_DATA_DIR,
+            cardano: CARDANO_DATA_DIR,
+            cardanoDbSync: CARDANO_DBSYNC_DIR,
+            midnight: MIDNIGHT_DATA_DIR,
+            midnightIndexer: MIDNIGHT_INDEXER_DATA_DIR,
+          };
+          for (const rawKey of payload.pruneDisabledDaemons) {
+            const key = String(rawKey || "").trim();
+            const chainOwner =
+              key === "midnightIndexer" ? "midnight" : key === "cardanoDbSync" ? "midnight" : key;
+            if (!pruneDirMap[key] || meshConfig.chains.includes(chainOwner)) continue;
+            try {
+              fs.rmSync(pruneDirMap[key], { recursive: true, force: true });
+              log("info", `Pruned disabled daemon data directory for '${key}' (${pruneDirMap[key]})`);
+            } catch (err) {
+              log("warn", `Could not prune '${key}' data dir: ${err.message}`);
+            }
+          }
+        }
 
         const myPubkey = String(hpCfg?.node?.public_key || "").toLowerCase();
         const unl = (Array.isArray(payload.unl) ? payload.unl : []).map((k) => String(k).toLowerCase());

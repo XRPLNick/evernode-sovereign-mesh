@@ -21,6 +21,7 @@ import {
   bootstrapCardanoMithrilDb,
   buildAlgodDaemonSpec,
   buildBitcoindDaemonSpec,
+  buildCardanoDbSyncSpec,
   buildCardanoRelaySpec,
   buildDogecoindDaemonSpec,
   buildLitecoindDaemonSpec,
@@ -153,11 +154,35 @@ test("Phase 1 & Phase 2 local daemon spec builders write bounded configs & verif
       assumeValid: false,
     });
     assert.ok(btcMain.args.includes("-prune=550"));
-    assert.ok(btcMain.args.includes("-dbcache=512"));
+    assert.ok(btcMain.args.includes("-dbcache=1536"));
     assert.ok(btcMain.args.includes("-par=4"));
     assert.ok(btcMain.args.includes("-maxconnections=16"));
     assert.ok(btcMain.args.includes("-assumevalid=0"));
     assert.ok(!btcMain.args.includes("-signet"));
+
+    // Mainnet with AssumeUTXO defaults to -dbcache=512 (dual chainstate RAM bound)
+    const btcMainAssume = buildBitcoindDaemonSpec({
+      binPath: "/usr/local/bin/bitcoind",
+      dataDir: path.join(tmp, "btc-au"),
+      rpcPass: "secret123",
+      network: "mainnet",
+      autoAssumeUtxo: true,
+    });
+    assert.ok(btcMainAssume.args.includes("-dbcache=512"));
+
+    const dbsync = buildCardanoDbSyncSpec({
+      binPath: "/contract/sovereign-mesh/bin/cardano-db-sync",
+      schemaDir: path.join(tmp, "schema"),
+      cardanoConfigPath: path.join(tmp, "cardano/config/config.json"),
+      socketPath: path.join(tmp, "cardano/node.socket"),
+      dbsyncDir: path.join(tmp, "dbsync"),
+      dbPass: "pgsecret123",
+      network: "preview",
+    });
+    assert.ok(dbsync.args.includes("-M640m"));
+    assert.ok(fs.existsSync(dbsync.cfgPath));
+    assert.ok(fs.existsSync(dbsync.pgpassPath));
+    assert.equal(dbsync.env.PGSSLMODE, "require");
 
     // Mainnet defaults to Bitcoin Core's compiled-in assumevalid unless explicitly disabled
     const btcMainDefault = buildBitcoindDaemonSpec({
@@ -263,16 +288,32 @@ test("Phase 1 & Phase 2 local daemon spec builders write bounded configs & verif
     assert.match(mithrilCalledArgs.env.AGGREGATOR_ENDPOINT, /pre-release-preview/);
     assert.ok(mithrilCalledArgs.env.ANCILLARY_VERIFICATION_KEY.length > 20);
 
-    // Verify Phase 1 mesh.json validates cleanly and preserves autoAssumeUtxo & deleteAssumeUtxoAfterLoad
+    // Verify Phase 1 v3.3.0 mesh.json validates cleanly with zero-compromise Bitcoin Genesis & Midnight Partner-Chain stack
     const phase1MeshRaw = JSON.parse(
       fs.readFileSync(path.resolve(__dirname, "../examples/phase1-full-local-daemons/mesh.json"), "utf8")
     );
     const phase1Check = validateMeshConfig(phase1MeshRaw);
     assert.equal(phase1Check.valid, true, `phase1 mesh.json invalid: ${phase1Check.errors.join("; ")}`);
-    assert.equal(phase1Check.config.chainOptions.bitcoin.autoAssumeUtxo, true);
-    assert.equal(phase1Check.config.chainOptions.bitcoin.deleteAssumeUtxoAfterLoad, true);
+    assert.equal(phase1Check.config.chainOptions.bitcoin.assumeValid, false);
+    assert.equal(phase1Check.config.chainOptions.bitcoin.autoAssumeUtxo, false);
+    assert.equal(phase1Check.config.chainOptions.bitcoin.requireHistoricalValidation, true);
+    assert.equal(phase1Check.config.chainOptions.bitcoin.dbCacheMb, 1536);
+    assert.equal(phase1Check.config.chainOptions.midnight.localDaemon, true);
+    assert.equal(phase1Check.config.chainOptions.midnight.localDbSync, true);
     const packsAll = selectRequiredPhase1Packs(phase1MeshRaw);
-    assert.deepEqual(packsAll.sort(), ["cardano", "midnight", "stellar", "xahau"]);
+    assert.deepEqual(packsAll.sort(), ["cardano", "dbsync", "midnight", "stellar", "xahau"]);
+
+    // Verify optional AssumeUTXO fields are also preserved when explicitly configured
+    const auCheck = validateMeshConfig({
+      ...phase1MeshRaw,
+      chainOptions: {
+        ...phase1MeshRaw.chainOptions,
+        bitcoin: { ...phase1MeshRaw.chainOptions.bitcoin, autoAssumeUtxo: true, deleteAssumeUtxoAfterLoad: true },
+      },
+    });
+    assert.equal(auCheck.valid, true);
+    assert.equal(auCheck.config.chainOptions.bitcoin.autoAssumeUtxo, true);
+    assert.equal(auCheck.config.chainOptions.bitcoin.deleteAssumeUtxoAfterLoad, true);
 
     const xrpl = buildRippledDaemonSpec({
       binPath: "/usr/local/bin/rippled",
@@ -953,9 +994,12 @@ test("v3.2 phase1-local-daemons-validator app strictly requires all 6 local daem
       bestHash: "00000000000000000001" + "a".repeat(44),
       powValid: true,
       pruned: true,
-      assumeUtxoActive: true,
+      assumeUtxoActive: false,
+      chainstateValidated: true,
+      historicalValidationPending: false,
+      assumeValidDisabled: true,
       fullySynced: true,
-      proofMethod: "bitcoind-v32.1-p2p+assumeutxo+double-sha256-pow",
+      proofMethod: "bitcoind-v32.1-p2p+full-sync+assumevalid=0+genesis-validated+double-sha256-pow",
     },
     ethereum: {
       verified: true,
@@ -995,14 +1039,16 @@ test("v3.2 phase1-local-daemons-validator app strictly requires all 6 local daem
     midnight: {
       verified: true,
       network: "preview",
-      localDaemon: false,
+      localDaemon: true,
       localIndexer: true,
+      localDbSync: true,
+      dbSyncBlockNo: 4965300,
       indexedHeight: 108000,
       height: 566900,
       finalizedHash: "0x" + "7".repeat(64),
       stateRoot: "0x" + "8".repeat(64),
-      quorumSources: 2,
-      proofMethod: "midnight-local-sqlite-indexer+scale-blake2b256",
+      quorumSources: 1,
+      proofMethod: "midnight-node-v2.1.300+cardano-dbsync+indexer-local-sqlite",
     },
     xahau: {
       verified: true,
@@ -1045,6 +1091,31 @@ test("v3.2 phase1-local-daemons-validator app strictly requires all 6 local daem
   const badRes = runAction(phase1App.initialState, "attest_phase1_local_daemons", { note: "should-reject" }, "n1", remoteStellar);
   assert.equal(badRes.ok, false);
   assert.match(String(badRes.error), /stellar_local_core_required/);
+
+  // Reject when Bitcoin historical Genesis validation is incomplete or assumeValid is still enabled
+  const unvalidatedBtc = {
+    ...fullLocalChains,
+    bitcoin: { ...fullLocalChains.bitcoin, chainstateValidated: false, historicalValidationPending: true },
+  };
+  const badBtcRes = runAction(phase1App.initialState, "attest_phase1_local_daemons", { note: "should-reject-btc" }, "n1b", unvalidatedBtc);
+  assert.equal(badBtcRes.ok, false);
+  assert.match(String(badBtcRes.error), /bitcoin_historical_genesis_validation_incomplete/);
+
+  // Reject when Midnight lacks local P2P midnight-node + cardano-db-sync (indexer-only fallback forbidden!)
+  const indexerOnlyMidnight = {
+    ...fullLocalChains,
+    midnight: { ...fullLocalChains.midnight, localDaemon: false, localDbSync: false },
+  };
+  const badMidRes = runAction(phase1App.initialState, "attest_phase1_local_daemons", { note: "should-reject-mid" }, "n1c", indexerOnlyMidnight);
+  assert.equal(badMidRes.ok, false);
+  assert.match(String(badMidRes.error), /midnight_full_local_node_dbsync_and_indexer_required/);
+
+  // Verify selectRequiredPhase1Packs pulls cardano + dbsync + midnight for local Partner-Chain Midnight
+  const midPacks = selectRequiredPhase1Packs({
+    chains: ["midnight"],
+    chainOptions: { midnight: { network: "preview", localDaemon: true, localIndexer: true, localDbSync: true } },
+  });
+  assert.ok(midPacks.includes("midnight") && midPacks.includes("cardano") && midPacks.includes("dbsync"));
 
   // Pass when all 6 local daemons verified
   const attRes = runAction(phase1App.initialState, "attest_phase1_local_daemons", { note: "all-6-local" }, "n2", fullLocalChains);

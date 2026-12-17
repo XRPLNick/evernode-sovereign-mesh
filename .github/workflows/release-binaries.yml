@@ -4,8 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (e.g. v3.2.0)"
-        default: "v3.2.0"
+        description: "Release tag to publish (e.g. v3.3.0)"
+        default: "v3.3.0"
         required: true
 
 permissions:
@@ -91,7 +91,7 @@ jobs:
           sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
           cat "${ARCHIVE}.sha256"
 
-      - name: Package Phase 1 Midnight Node v2.1.101 + Standalone Indexer v4.4.200-rc.1 portable pack
+      - name: Package Phase 1 Midnight Node v2.1.300 + Standalone Indexer v4.4.200 portable pack
         env:
           TAG: ${{ inputs.tag }}
         run: |
@@ -101,7 +101,7 @@ jobs:
           docker run --rm --user 0:0 --entrypoint /bin/bash \
             -v "$STAGE:/out" \
             -v "$PWD/scripts/package-portable-elf.sh:/pkg.sh:ro" \
-            docker.io/midnightntwrk/midnight-node:2.1.101 -c '
+            docker.io/midnightntwrk/midnight-node:2.1.300 -c '
               set -euo pipefail
               /pkg.sh /midnight-node /out midnight-node midnight-node-libs
               mkdir -p /out/midnight-res
@@ -111,7 +111,7 @@ jobs:
           docker run --rm --user 0:0 --entrypoint /bin/bash \
             -v "$STAGE:/out" \
             -v "$PWD/scripts/package-portable-elf.sh:/pkg.sh:ro" \
-            docker.io/midnightntwrk/indexer-standalone:4.4.200-rc.1 -c '
+            docker.io/midnightntwrk/indexer-standalone:4.4.200 -c '
               set -euo pipefail
               /pkg.sh /usr/local/bin/indexer-standalone /out indexer-standalone midnight-indexer-libs
               mkdir -p /out/midnight-indexer-config
@@ -159,6 +159,119 @@ jobs:
           sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
           cat "${ARCHIVE}.sha256"
 
+      - name: Package Phase 1 Cardano DB-Sync 13.8.0.0 + Portable PostgreSQL 16 (Ubuntu 20.04 GLIBC 2.31) pack
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          STAGE="/tmp/smesh-phase1-dbsync-${TAG}"
+          rm -rf "$STAGE" && mkdir -p "$STAGE/cardano-dbsync-schema" "$STAGE/postgres-16/bin" "$STAGE/postgres-16/lib" "$STAGE/postgres-16/share" "$STAGE/postgres-16/syslibs"
+          curl -fsSL "https://github.com/IntersectMBO/cardano-db-sync/releases/download/13.8.0.0/cardano-db-sync-13.8.0.0-linux-amd64.tar.gz" -o /tmp/cardano-dbsync.tar.gz
+          rm -rf /tmp/dbsync-extract && mkdir -p /tmp/dbsync-extract
+          tar -xzf /tmp/cardano-dbsync.tar.gz -C /tmp/dbsync-extract
+          rm -f /tmp/cardano-dbsync.tar.gz
+          cp -r /tmp/dbsync-extract/schema/* "$STAGE/cardano-dbsync-schema/"
+          docker run --rm --user 0:0 --entrypoint /bin/bash \
+            -v "$STAGE:/out" \
+            -v "/tmp/dbsync-extract:/dbsync:ro" \
+            -v "$PWD/scripts/package-portable-elf.sh:/pkg.sh:ro" \
+            docker.io/library/debian:trixie-slim -c '
+              set -euo pipefail
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq && apt-get install -y -qq --no-install-recommends libpq5 >/dev/null
+              DBSYNC_BIN="$(find /dbsync -type f -name cardano-db-sync | head -n 1)"
+              DBTOOL_BIN="$(find /dbsync -type f -name cardano-db-tool | head -n 1)"
+              EXTRA_LIB="$(find /dbsync -type d -name lib | head -n 1 || true)"
+              /pkg.sh "$DBSYNC_BIN" /out cardano-db-sync cardano-dbsync-libs "$EXTRA_LIB"
+              /pkg.sh "$DBTOOL_BIN" /out cardano-db-tool cardano-dbsync-libs "$EXTRA_LIB"
+            '
+          rm -rf /tmp/dbsync-extract
+
+          # Build native Ubuntu 20.04 (GLIBC 2.31) portable PostgreSQL 16 + libnss_wrapper inside Evernode Sashimono image
+          docker run --rm --user 0:0 --entrypoint /bin/bash \
+            -v "$STAGE:/out" \
+            evernode/sashimono:hp.latest-ubt.20.04-njs.20 -c '
+              set -euo pipefail
+              export DEBIAN_FRONTEND=noninteractive
+              find /lib /usr/lib -maxdepth 3 -name "*.so*" -printf "%f\n" 2>/dev/null | sort -u > /tmp/base-libs.txt
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends curl gnupg ca-certificates libnss-wrapper openssl >/dev/null
+              curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor -o /usr/share/keyrings/pgdg.gpg
+              echo "deb [signed-by=/usr/share/keyrings/pgdg.gpg] https://apt-archive.postgresql.org/pub/repos/apt focal-pgdg main" > /etc/apt/sources.list.d/pgdg.list
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends postgresql-16 postgresql-client-16 >/dev/null
+
+              for b in postgres initdb pg_ctl psql pg_isready pg_dump pg_restore; do
+                cp -L "/usr/lib/postgresql/16/bin/$b" "/out/postgres-16/bin/$b"
+                chmod 0755 "/out/postgres-16/bin/$b"
+              done
+              cp -a /usr/lib/postgresql/16/lib/* /out/postgres-16/lib/
+              cp -a /usr/share/postgresql/16/* /out/postgres-16/share/
+
+              NSS_LIB="$(find /usr/lib /lib -name "libnss_wrapper.so*" 2>/dev/null | head -n 1)"
+              cp -L "$NSS_LIB" /out/postgres-16/syslibs/libnss_wrapper.so
+              chmod 0755 /out/postgres-16/syslibs/libnss_wrapper.so
+
+              # Copy all non-base shared libraries required by postgres binaries & loadable modules (excluding core glibc)
+              {
+                for f in /out/postgres-16/bin/* /out/postgres-16/lib/*.so; do
+                  [ -f "$f" ] && ldd "$f" 2>/dev/null || true
+                done
+              } | awk "{ if (\$3 ~ /^\//) print \$3; else if (\$1 ~ /^\//) print \$1; }" | sort -u | while IFS= read -r lib; do
+                [ -f "$lib" ] || continue
+                base="$(basename "$lib")"
+                case "$base" in
+                  libc.so*|libm.so*|libdl.so*|libpthread.so*|librt.so*|libresolv.so*|ld-linux*|libnss_*|libcrypt.so*|libgcc_s.so*|libstdc++.so*)
+                    continue
+                    ;;
+                esac
+                if ! grep -Fxq "$base" /tmp/base-libs.txt; then
+                  cp -L "$lib" "/out/postgres-16/syslibs/$base"
+                fi
+              done
+
+              # Wrap postgres binary in-place so initdb & pg_ctl automatically inject dynamic_library_path
+              mv /out/postgres-16/bin/postgres /out/postgres-16/bin/postgres.real
+              cat > /out/postgres-16/bin/postgres << "PGEOF"
+#!/bin/sh
+BDIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+for arg in "$@"; do
+  case "$arg" in
+    -V|--version|--help|--describe-config|-C) exec "$BDIR/postgres.real" "$@" ;;
+  esac
+done
+exec "$BDIR/postgres.real" -c "dynamic_library_path=$BDIR/../lib:\$libdir" "$@"
+PGEOF
+              chmod 0755 /out/postgres-16/bin/postgres
+
+              # Top-level portable wrappers with unmapped-UID libnss_wrapper fallback
+              for tool in postgres initdb pg_ctl psql pg_isready pg_dump pg_restore; do
+                EXTRA_ARGS=""
+                if [ "$tool" = "initdb" ]; then
+                  EXTRA_ARGS="-L \"\$DIR/postgres-16/share\""
+                fi
+                cat > "/out/$tool" << TOOLEOF
+#!/bin/sh
+DIR="\$(CDPATH= cd -- "\$(dirname -- "\$0")" && pwd)"
+export LD_LIBRARY_PATH="\$DIR/postgres-16/syslibs:\$DIR/postgres-16/lib:\${LD_LIBRARY_PATH:-}"
+if ! id -un >/dev/null 2>&1; then
+  PWFILE="/tmp/smesh-pg-passwd-\$(id -u)"
+  printf "meshpg:x:%s:%s:meshpg:/tmp:/bin/sh\n" "\$(id -u)" "\$(id -g)" > "\$PWFILE"
+  export NSS_WRAPPER_PASSWD="\$PWFILE"
+  export NSS_WRAPPER_GROUP="/etc/group"
+  export LD_PRELOAD="\$DIR/postgres-16/syslibs/libnss_wrapper.so\${LD_PRELOAD:+:\$LD_PRELOAD}"
+fi
+exec "\$DIR/postgres-16/bin/$tool" $EXTRA_ARGS "\$@"
+TOOLEOF
+                chmod 0755 "/out/$tool"
+              done
+              chmod -R a+rX /out/postgres-16 /out/cardano-dbsync-schema
+            '
+          ARCHIVE="sovereign-mesh-phase1-cardano-dbsync-linux-amd64-${TAG}.tar.gz"
+          tar -czf "${ARCHIVE}" -C "$STAGE" .
+          sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
+          cat "${ARCHIVE}.sha256"
+
       - name: Generate SHA-256 manifest & verify ALL binaries as UID 10000 inside official Evernode Ubuntu 20.04 Sashimono image
         env:
           TAG: ${{ inputs.tag }}
@@ -174,6 +287,7 @@ jobs:
               xahau: `sovereign-mesh-phase1-xahaud-linux-amd64-${tag}.tar.gz`,
               midnight: `sovereign-mesh-phase1-midnight-linux-amd64-${tag}.tar.gz`,
               cardano: `sovereign-mesh-phase1-cardano-node-linux-amd64-${tag}.tar.gz`,
+              dbsync: `sovereign-mesh-phase1-cardano-dbsync-linux-amd64-${tag}.tar.gz`,
             };
             const out = { tag, generatedAt: new Date().toISOString(), packs: {} };
             for (const [k, filename] of Object.entries(packs)) {
@@ -196,29 +310,56 @@ jobs:
             "sovereign-mesh-phase1-stellar-core-linux-amd64-${TAG}.tar.gz" \
             "sovereign-mesh-phase1-xahaud-linux-amd64-${TAG}.tar.gz" \
             "sovereign-mesh-phase1-midnight-linux-amd64-${TAG}.tar.gz" \
-            "sovereign-mesh-phase1-cardano-node-linux-amd64-${TAG}.tar.gz"; do
+            "sovereign-mesh-phase1-cardano-node-linux-amd64-${TAG}.tar.gz" \
+            "sovereign-mesh-phase1-cardano-dbsync-linux-amd64-${TAG}.tar.gz"; do
             tar -xzf "$arc" -C /tmp/verify-bins
           done
 
-          docker run --rm --user 10000:0 -e HOME=/tmp --entrypoint /bin/bash \
-            -v /tmp/verify-bins:/bins:ro \
-            evernode/sashimono:hp.latest-ubt.20.04-njs.20 -c '
-              set -e
-              echo "1. bitcoind:" && /bins/bitcoind --version | head -n 1 | grep -F "v32.1"
-              echo "2. bitcoin-cli:" && /bins/bitcoin-cli --version | head -n 1 | grep -F "v32.1"
-              echo "3. helios:" && /bins/helios --version
-              echo "4. mithril-client:" && /bins/mithril-client --version
-              echo "5. mesh-http-get:" && /bins/mesh-http-get https://book.play.dev.cardano.org/environments/preview/config.json /tmp/cardano-preview.json && test -s /tmp/cardano-preview.json
-              echo "6. stellar-core:" && /bins/stellar-core version | head -n 3
-              echo "7. xahaud:" && /bins/xahaud --version | head -n 3
-              echo "8. midnight-node:" && /bins/midnight-node --version
-              echo "9. indexer-standalone:" && (/bins/indexer-standalone --version 2>&1 || /bins/indexer-standalone --help 2>&1 || true) | head -n 5
-              echo "10. cardano-node:" && /bins/cardano-node --version
-              echo "11. cardano-cli:" && /bins/cardano-cli --version
-              test -f /bins/cardano-configs/preview/config.json
-              test -f /bins/midnight-res/res/cfg/preview.toml
-              test -f /bins/midnight-indexer-config/config.yaml
-            '
+          for TEST_UID in 10000 10999; do
+            echo "=== Verifying ALL portable binaries as UID ${TEST_UID}:0 inside Evernode Ubuntu 20.04 Sashimono ==="
+            docker run --rm --user "${TEST_UID}:0" -e HOME=/tmp --entrypoint /bin/bash \
+              -v /tmp/verify-bins:/bins:ro \
+              evernode/sashimono:hp.latest-ubt.20.04-njs.20 -c '
+                set -e
+                echo "1. bitcoind:" && /bins/bitcoind --version | head -n 1 | grep -F "v32.1"
+                echo "2. bitcoin-cli:" && /bins/bitcoin-cli --version | head -n 1 | grep -F "v32.1"
+                echo "3. helios:" && /bins/helios --version
+                echo "4. mithril-client:" && /bins/mithril-client --version
+                echo "5. mesh-http-get:" && /bins/mesh-http-get https://book.play.dev.cardano.org/environments/preview/config.json /tmp/cardano-preview.json && test -s /tmp/cardano-preview.json
+                echo "6. stellar-core:" && /bins/stellar-core version | head -n 3
+                echo "7. xahaud:" && /bins/xahaud --version | head -n 3
+                echo "8. midnight-node:" && /bins/midnight-node --version | grep -F "2.1.300"
+                echo "9. indexer-standalone:" && (/bins/indexer-standalone --version 2>&1 || /bins/indexer-standalone --help 2>&1 || true) | head -n 5
+                echo "10. cardano-node:" && /bins/cardano-node --version
+                echo "11. cardano-cli:" && /bins/cardano-cli --version
+                echo "12. cardano-db-sync:" && /bins/cardano-db-sync --version
+                echo "13. cardano-db-tool:" && /bins/cardano-db-tool --version
+                echo "14. PostgreSQL 16 initdb + TLS + mmap + plpgsql:"
+                PG_TEST=/tmp/pg-verify
+                rm -rf "$PG_TEST" && mkdir -p "$PG_TEST/data" "$PG_TEST/run" "$PG_TEST/ssl"
+                printf "testpass123\n" > "$PG_TEST/pw"
+                openssl req -new -x509 -days 1 -nodes -out "$PG_TEST/ssl/server.crt" -keyout "$PG_TEST/ssl/server.key" -subj "/CN=127.0.0.1" 2>/dev/null
+                chmod 600 "$PG_TEST/ssl/server.key"
+                /bins/initdb -D "$PG_TEST/data" -U meshpg --pwfile="$PG_TEST/pw" --auth-local=trust --auth-host=scram-sha-256 --encoding=UTF8 --locale=C >/dev/null
+                cat > "$PG_TEST/data/postgresql.conf" <<PGCFG
+listen_addresses = '\''127.0.0.1'\''
+port = 15432
+unix_socket_directories = '\''/tmp/pg-verify/run'\''
+ssl = on
+ssl_cert_file = '\''/tmp/pg-verify/ssl/server.crt'\''
+ssl_key_file = '\''/tmp/pg-verify/ssl/server.key'\''
+dynamic_shared_memory_type = mmap
+PGCFG
+                /bins/pg_ctl -D "$PG_TEST/data" -l "$PG_TEST/pg.log" -w start >/dev/null
+                PGPASSWORD=testpass123 PGSSLMODE=require /bins/psql -h 127.0.0.1 -p 15432 -U meshpg -d postgres -c "CREATE DATABASE cexplorer;"
+                PGPASSWORD=testpass123 PGSSLMODE=require /bins/psql -h 127.0.0.1 -p 15432 -U meshpg -d cexplorer -c "DO \$\$ BEGIN PERFORM 1; END \$\$;"
+                /bins/pg_ctl -D "$PG_TEST/data" -m fast -w stop >/dev/null
+                test -f /bins/cardano-configs/preview/config.json
+                test -f /bins/midnight-res/res/cfg/preview.toml
+                test -f /bins/midnight-indexer-config/config.yaml
+                test -d /bins/cardano-dbsync-schema
+              '
+          done
 
           sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user
           echo "Verifying portable baseline x86-64 Helios execution under qemu-x86_64 -cpu qemu64..."
@@ -241,9 +382,11 @@ jobs:
             "sovereign-mesh-phase1-midnight-linux-amd64-${TAG}.tar.gz.sha256"
             "sovereign-mesh-phase1-cardano-node-linux-amd64-${TAG}.tar.gz"
             "sovereign-mesh-phase1-cardano-node-linux-amd64-${TAG}.tar.gz.sha256"
+            "sovereign-mesh-phase1-cardano-dbsync-linux-amd64-${TAG}.tar.gz"
+            "sovereign-mesh-phase1-cardano-dbsync-linux-amd64-${TAG}.tar.gz.sha256"
             "sovereign-mesh-bins-manifest-${TAG}.json"
           )
           gh release upload "${TAG}" "${ASSETS[@]}" --clobber || \
           gh release create "${TAG}" "${ASSETS[@]}" \
-            --title "Sovereign Mesh ${TAG} — Portable Linux amd64 Core + Phase 1 Local Daemon Binaries" \
-            --notes "Reproducibly packaged, SHA-256 verified portable Linux amd64 binaries (Bitcoin Core v32.1, portable baseline x86-64 Helios v0.12.2, Mithril v0.13.9, Stellar Core v30.0.0, Xahaud 2026.12.7, Midnight Node v2.1.101 + Indexer v4.4.200-rc.1, Cardano Node 11.1.3 + CLI) verified as UID 10000 inside Evernode Ubuntu 20.04 Sashimono."
+            --title "Sovereign Mesh ${TAG} — Portable Linux amd64 Core + Phase 1 Local Daemon & Partner-Chain Binaries" \
+            --notes "Reproducibly packaged, SHA-256 verified portable Linux amd64 binaries (Bitcoin Core v32.1, portable baseline x86-64 Helios v0.12.2, Mithril v0.13.9, Stellar Core v30.0.0, Xahaud 2026.12.7, Midnight Node v2.1.300 + Indexer v4.4.200, Cardano Node 11.1.3 + CLI, Cardano DB-Sync 13.8.0.0 + Portable PostgreSQL 16) verified as UID 10000 and unmapped UID 10999 inside Evernode Ubuntu 20.04 Sashimono."

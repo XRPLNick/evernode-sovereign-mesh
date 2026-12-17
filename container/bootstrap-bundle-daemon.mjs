@@ -51,6 +51,11 @@ export const PHASE1_DAEMON_PACKS = {
     url: `${RELEASE_BASE_URL}/sovereign-mesh-phase1-cardano-node-linux-amd64-${RELEASE_TAG}.tar.gz`,
     sha256: "8e0d22a6fbcf94e56e9567fe116c51f4baba554402e2a0ff922da0033f14a7a1",
   },
+  dbsync: {
+    sentinel: "cardano-db-sync",
+    url: `${RELEASE_BASE_URL}/sovereign-mesh-phase1-cardano-dbsync-linux-amd64-${RELEASE_TAG}.tar.gz`,
+    sha256: "",
+  },
 };
 
 const CONTRACT_DIR = process.argv[2] || process.env.CONTRACT_DIR || "/contract";
@@ -98,20 +103,30 @@ async function downloadFileWithSha256(url, destPath, expectedSha256, label = "ar
 export function selectRequiredPhase1Packs(meshConfig) {
   const chains = Array.isArray(meshConfig?.chains) ? meshConfig.chains : [];
   const co = meshConfig?.chainOptions || {};
-  const needed = [];
+  const needed = new Set();
   if (chains.includes("stellar") && co?.stellar?.localDaemon === true) {
-    needed.push("stellar");
+    needed.add("stellar");
   }
   if (chains.includes("xahau") && co?.xahau?.localDaemon === true) {
-    needed.push("xahau");
+    needed.add("xahau");
   }
   if (chains.includes("midnight") && (co?.midnight?.localDaemon === true || co?.midnight?.localIndexer === true)) {
-    needed.push("midnight");
+    needed.add("midnight");
+    const midNet = String(co?.midnight?.network || "preview").trim().toLowerCase();
+    const needsLocalDbSync =
+      co?.midnight?.localDbSync === true ||
+      (co?.midnight?.localDaemon === true &&
+        !["dev", "local", "undeployed"].includes(midNet) &&
+        !String(co?.midnight?.dbSyncPostgresUrl || "").trim());
+    if (needsLocalDbSync) {
+      needed.add("cardano");
+      needed.add("dbsync");
+    }
   }
   if (chains.includes("cardano") && (co?.cardano?.mode === "relay" || co?.cardano?.localDaemon === true)) {
-    needed.push("cardano");
+    needed.add("cardano");
   }
-  return needed;
+  return [...needed];
 }
 
 async function ensureArchiveExtracted({ label, url, sha256, sentinels, archiveName }) {
@@ -127,27 +142,50 @@ async function ensureArchiveExtracted({ label, url, sha256, sentinels, archiveNa
   log("info", `Extracted ${label} binaries into ${BINS_DIR}`);
 }
 
-async function ensurePortableBinaries(nodeEnv) {
+const ALL_BUNDLE_EXECUTABLES = [
+  "bitcoind",
+  "bitcoin-cli",
+  "helios",
+  "helios.elf",
+  "mithril-client",
+  "mesh-http-get",
+  "stellar-core",
+  "stellar-core.elf",
+  "xahaud",
+  "xahaud.elf",
+  "midnight-node",
+  "midnight-node.elf",
+  "indexer-standalone",
+  "indexer-standalone.elf",
+  "cardano-node",
+  "cardano-node.elf",
+  "cardano-cli",
+  "cardano-cli.elf",
+  "cardano-db-sync",
+  "cardano-db-sync.elf",
+  "cardano-db-tool",
+  "cardano-db-tool.elf",
+  "postgres",
+  "initdb",
+  "pg_ctl",
+  "psql",
+  "pg_isready",
+  "pg_dump",
+  "pg_restore",
+  "pg-openssl",
+];
+
+function chmodBundleExecutables(binsDir = BINS_DIR) {
+  for (const bin of ALL_BUNDLE_EXECUTABLES) {
+    const p = path.join(binsDir, bin);
+    if (fs.existsSync(p)) fs.chmodSync(p, 0o755);
+  }
+}
+
+export async function ensurePhase1PacksForConfig(meshConfig, { packOverrides = {} } = {}) {
   fs.mkdirSync(BINS_DIR, { recursive: true });
-  const binsUrl = String(nodeEnv.binsUrl || process.env.SOVEREIGN_MESH_BINS_URL || DEFAULT_PORTABLE_BINS_URL).trim();
-  const binsSha256 = String(
-    nodeEnv.binsSha256 || process.env.SOVEREIGN_MESH_BINS_SHA256 || DEFAULT_PORTABLE_BINS_SHA256
-  )
-    .trim()
-    .toLowerCase();
-
-  const tasks = [
-    ensureArchiveExtracted({
-      label: "core",
-      url: binsUrl,
-      sha256: binsSha256,
-      sentinels: ["bitcoind", "bitcoin-cli", "helios", "mithril-client", "mesh-http-get"],
-      archiveName: "portable-bins-core.tar.gz",
-    }),
-  ];
-
-  const requiredPacks = selectRequiredPhase1Packs(nodeEnv.meshConfig);
-  const packOverrides = nodeEnv.phase1Packs || {};
+  const requiredPacks = selectRequiredPhase1Packs(meshConfig);
+  const tasks = [];
   for (const key of requiredPacks) {
     const def = PHASE1_DAEMON_PACKS[key];
     if (!def) continue;
@@ -162,33 +200,32 @@ async function ensurePortableBinaries(nodeEnv) {
       })
     );
   }
-
-  await Promise.all(tasks);
-
-  const executables = [
-    "bitcoind",
-    "bitcoin-cli",
-    "helios",
-    "helios.elf",
-    "mithril-client",
-    "mesh-http-get",
-    "stellar-core",
-    "stellar-core.elf",
-    "xahaud",
-    "xahaud.elf",
-    "midnight-node",
-    "midnight-node.elf",
-    "indexer-standalone",
-    "indexer-standalone.elf",
-    "cardano-node",
-    "cardano-node.elf",
-    "cardano-cli",
-    "cardano-cli.elf",
-  ];
-  for (const bin of executables) {
-    const p = path.join(BINS_DIR, bin);
-    if (fs.existsSync(p)) fs.chmodSync(p, 0o755);
+  if (tasks.length > 0) {
+    await Promise.all(tasks);
+    chmodBundleExecutables(BINS_DIR);
   }
+  return requiredPacks;
+}
+
+async function ensurePortableBinaries(nodeEnv) {
+  fs.mkdirSync(BINS_DIR, { recursive: true });
+  const binsUrl = String(nodeEnv.binsUrl || process.env.SOVEREIGN_MESH_BINS_URL || DEFAULT_PORTABLE_BINS_URL).trim();
+  const binsSha256 = String(
+    nodeEnv.binsSha256 || process.env.SOVEREIGN_MESH_BINS_SHA256 || DEFAULT_PORTABLE_BINS_SHA256
+  )
+    .trim()
+    .toLowerCase();
+
+  await ensureArchiveExtracted({
+    label: "core",
+    url: binsUrl,
+    sha256: binsSha256,
+    sentinels: ["bitcoind", "bitcoin-cli", "helios", "mithril-client", "mesh-http-get"],
+    archiveName: "portable-bins-core.tar.gz",
+  });
+
+  await ensurePhase1PacksForConfig(nodeEnv.meshConfig, { packOverrides: nodeEnv.phase1Packs || {} });
+  chmodBundleExecutables(BINS_DIR);
 }
 
 function seedMeshStateFiles(nodeEnv) {
@@ -209,8 +246,13 @@ function seedMeshStateFiles(nodeEnv) {
 function superviseForever(nodeEnv) {
   const supervisorScript = path.join(RUNTIME_DIR, "container", "supervisor.mjs");
   const btcNet = String(nodeEnv.bitcoinNetwork || "signet");
+  const manifestAssumeValid = nodeEnv.meshConfig?.chainOptions?.bitcoin?.assumeValid;
   const btcAssumeValid =
-    typeof nodeEnv.bitcoinAssumeValid === "boolean" ? nodeEnv.bitcoinAssumeValid : btcNet === "mainnet";
+    typeof manifestAssumeValid === "boolean"
+      ? manifestAssumeValid
+      : typeof nodeEnv.bitcoinAssumeValid === "boolean"
+      ? nodeEnv.bitcoinAssumeValid
+      : btcNet === "mainnet";
   const childEnv = {
     ...process.env,
     HOME: MESH_DIR,

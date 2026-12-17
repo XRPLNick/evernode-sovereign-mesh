@@ -15,7 +15,7 @@ const MESH_NAME_RE = /^[a-z0-9][a-z0-9-_]{1,62}$/;
 
 const DEFAULT_MESH_CONFIG = Object.freeze({
   name: "sovereign-mesh-flagship",
-  version: "2.0.0",
+  version: "3.3.0",
   chains: ["bitcoin", "ethereum", "cardano", "stellar", "midnight", "xahau"],
   validators: 3,
   consensus: {
@@ -110,6 +110,12 @@ function normalizeRawMeshConfig(raw = {}) {
         ...(btcOpts.autoAssumeUtxo !== undefined ? { autoAssumeUtxo: Boolean(btcOpts.autoAssumeUtxo) } : {}),
         ...(btcOpts.deleteAssumeUtxoAfterLoad !== undefined
           ? { deleteAssumeUtxoAfterLoad: Boolean(btcOpts.deleteAssumeUtxoAfterLoad) }
+          : {}),
+        ...(btcOpts.requireHistoricalValidation !== undefined
+          ? { requireHistoricalValidation: Boolean(btcOpts.requireHistoricalValidation) }
+          : {}),
+        ...(btcOpts.dbCacheMb !== undefined && Number.isFinite(Number(btcOpts.dbCacheMb))
+          ? { dbCacheMb: Number(btcOpts.dbCacheMb) }
           : {}),
       },
     },
@@ -208,7 +214,11 @@ function computeRecommendedHostResources(config) {
         mode = "xdr-sha256-quorum";
       }
     } else if (chain === "midnight") {
-      if (co.localDaemon === true) {
+      if (co.localDaemon === true && co.localDbSync === true) {
+        ramMb = 2048;
+        diskMb = 26000;
+        mode = "midnight-node+cardano-dbsync+indexer";
+      } else if (co.localDaemon === true) {
         ramMb = co.localIndexer ? 1536 : 1024;
         diskMb = co.localIndexer ? 6000 : 4000;
         mode = co.localIndexer ? "midnight-node+indexer" : "midnight-node-pruned";
@@ -221,7 +231,7 @@ function computeRecommendedHostResources(config) {
       }
     } else if (chain === "xahau") {
       if (co.localDaemon === true) {
-        ramMb = 2048;
+        ramMb = 1280;
         diskMb = 6000;
         mode = "xahaud-online-delete-256";
       } else {
