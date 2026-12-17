@@ -229,44 +229,45 @@ jobs:
                   cp -L "$lib" "/out/postgres-16/syslibs/$base"
                 fi
               done
-
-              # Wrap postgres binary in-place so initdb & pg_ctl automatically inject dynamic_library_path
-              mv /out/postgres-16/bin/postgres /out/postgres-16/bin/postgres.real
-              cat > /out/postgres-16/bin/postgres << "PGEOF"
-#!/bin/sh
-BDIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-for arg in "$@"; do
-  case "$arg" in
-    -V|--version|--help|--describe-config|-C) exec "$BDIR/postgres.real" "$@" ;;
-  esac
-done
-exec "$BDIR/postgres.real" -c "dynamic_library_path=$BDIR/../lib:\$libdir" "$@"
-PGEOF
-              chmod 0755 /out/postgres-16/bin/postgres
-
-              # Top-level portable wrappers with unmapped-UID libnss_wrapper fallback
-              for tool in postgres initdb pg_ctl psql pg_isready pg_dump pg_restore; do
-                EXTRA_ARGS=""
-                if [ "$tool" = "initdb" ]; then
-                  EXTRA_ARGS="-L \"\$DIR/postgres-16/share\""
-                fi
-                cat > "/out/$tool" << TOOLEOF
-#!/bin/sh
-DIR="\$(CDPATH= cd -- "\$(dirname -- "\$0")" && pwd)"
-export LD_LIBRARY_PATH="\$DIR/postgres-16/syslibs:\$DIR/postgres-16/lib:\${LD_LIBRARY_PATH:-}"
-if ! id -un >/dev/null 2>&1; then
-  PWFILE="/tmp/smesh-pg-passwd-\$(id -u)"
-  printf "meshpg:x:%s:%s:meshpg:/tmp:/bin/sh\n" "\$(id -u)" "\$(id -g)" > "\$PWFILE"
-  export NSS_WRAPPER_PASSWD="\$PWFILE"
-  export NSS_WRAPPER_GROUP="/etc/group"
-  export LD_PRELOAD="\$DIR/postgres-16/syslibs/libnss_wrapper.so\${LD_PRELOAD:+:\$LD_PRELOAD}"
-fi
-exec "\$DIR/postgres-16/bin/$tool" $EXTRA_ARGS "\$@"
-TOOLEOF
-                chmod 0755 "/out/$tool"
-              done
-              chmod -R a+rX /out/postgres-16 /out/cardano-dbsync-schema
+              chmod -R a+rX /out/postgres-16
             '
+
+          # Wrap postgres binary in-place so initdb & pg_ctl automatically inject dynamic_library_path
+          mv "$STAGE/postgres-16/bin/postgres" "$STAGE/postgres-16/bin/postgres.real"
+          printf '%s\n' \
+            '#!/bin/sh' \
+            'BDIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"' \
+            'for arg in "$@"; do' \
+            '  case "$arg" in' \
+            '    -V|--version|--help|--describe-config|-C) exec "$BDIR/postgres.real" "$@" ;;' \
+            '  esac' \
+            'done' \
+            'exec "$BDIR/postgres.real" -c "dynamic_library_path=$BDIR/../lib:\$libdir" "$@"' \
+            > "$STAGE/postgres-16/bin/postgres"
+          chmod 0755 "$STAGE/postgres-16/bin/postgres"
+
+          # Top-level portable wrappers with unmapped-UID libnss_wrapper fallback
+          for tool in postgres initdb pg_ctl psql pg_isready pg_dump pg_restore; do
+            EXTRA_ARGS=""
+            if [ "$tool" = "initdb" ]; then
+              EXTRA_ARGS='-L "$DIR/postgres-16/share"'
+            fi
+            printf '%s\n' \
+              '#!/bin/sh' \
+              'DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"' \
+              'export LD_LIBRARY_PATH="$DIR/postgres-16/syslibs:$DIR/postgres-16/lib:${LD_LIBRARY_PATH:-}"' \
+              'if ! id -un >/dev/null 2>&1; then' \
+              '  PWFILE="/tmp/smesh-pg-passwd-$(id -u)"' \
+              '  printf "meshpg:x:%s:%s:meshpg:/tmp:/bin/sh\n" "$(id -u)" "$(id -g)" > "$PWFILE"' \
+              '  export NSS_WRAPPER_PASSWD="$PWFILE"' \
+              '  export NSS_WRAPPER_GROUP="/etc/group"' \
+              '  export LD_PRELOAD="$DIR/postgres-16/syslibs/libnss_wrapper.so${LD_PRELOAD:+:$LD_PRELOAD}"' \
+              'fi' \
+              "exec \"\$DIR/postgres-16/bin/${tool}\" ${EXTRA_ARGS} \"\$@\"" \
+              > "$STAGE/$tool"
+            chmod 0755 "$STAGE/$tool"
+          done
+          chmod -R a+rX "$STAGE/postgres-16" "$STAGE/cardano-dbsync-schema"
           ARCHIVE="sovereign-mesh-phase1-cardano-dbsync-linux-amd64-${TAG}.tar.gz"
           tar -czf "${ARCHIVE}" -C "$STAGE" .
           sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
@@ -341,15 +342,7 @@ TOOLEOF
                 openssl req -new -x509 -days 1 -nodes -out "$PG_TEST/ssl/server.crt" -keyout "$PG_TEST/ssl/server.key" -subj "/CN=127.0.0.1" 2>/dev/null
                 chmod 600 "$PG_TEST/ssl/server.key"
                 /bins/initdb -D "$PG_TEST/data" -U meshpg --pwfile="$PG_TEST/pw" --auth-local=trust --auth-host=scram-sha-256 --encoding=UTF8 --locale=C >/dev/null
-                cat > "$PG_TEST/data/postgresql.conf" <<PGCFG
-listen_addresses = '\''127.0.0.1'\''
-port = 15432
-unix_socket_directories = '\''/tmp/pg-verify/run'\''
-ssl = on
-ssl_cert_file = '\''/tmp/pg-verify/ssl/server.crt'\''
-ssl_key_file = '\''/tmp/pg-verify/ssl/server.key'\''
-dynamic_shared_memory_type = mmap
-PGCFG
+                printf "listen_addresses = '\''127.0.0.1'\''\nport = 15432\nunix_socket_directories = '\''/tmp/pg-verify/run'\''\nssl = on\nssl_cert_file = '\''/tmp/pg-verify/ssl/server.crt'\''\nssl_key_file = '\''/tmp/pg-verify/ssl/server.key'\''\ndynamic_shared_memory_type = mmap\n" > "$PG_TEST/data/postgresql.conf"
                 /bins/pg_ctl -D "$PG_TEST/data" -l "$PG_TEST/pg.log" -w start >/dev/null
                 PGPASSWORD=testpass123 PGSSLMODE=require /bins/psql -h 127.0.0.1 -p 15432 -U meshpg -d postgres -c "CREATE DATABASE cexplorer;"
                 PGPASSWORD=testpass123 PGSSLMODE=require /bins/psql -h 127.0.0.1 -p 15432 -U meshpg -d cexplorer -c "DO \$\$ BEGIN PERFORM 1; END \$\$;"
