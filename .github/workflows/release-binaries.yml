@@ -136,6 +136,7 @@ jobs:
           tar -xzf /tmp/cardano-node.tar.gz -C /tmp/cardano-extract
           rm -f /tmp/cardano-node.tar.gz
           docker run --rm --user 0:0 --entrypoint /bin/bash \
+            -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
             -v "$STAGE:/out" \
             -v "/tmp/cardano-extract:/cardano:ro" \
             -v "$PWD/scripts/package-portable-elf.sh:/pkg.sh:ro" \
@@ -146,12 +147,58 @@ jobs:
               EXTRA_LIB="$(find /cardano -type d -name lib | head -n 1 || true)"
               /pkg.sh "$NODE_BIN" /out cardano-node cardano-libs "$EXTRA_LIB"
               /pkg.sh "$CLI_BIN" /out cardano-cli cardano-libs "$EXTRA_LIB"
+              chown -R "${HOST_UID}:${HOST_GID}" /out
             '
           for net in preview preprod mainnet; do
             mkdir -p "$STAGE/cardano-configs/${net}"
-            for f in config.json topology.json byron-genesis.json shelley-genesis.json alonzo-genesis.json conway-genesis.json; do
+            for f in config.json topology.json byron-genesis.json shelley-genesis.json alonzo-genesis.json conway-genesis.json checkpoints.json peer-snapshot.json; do
               curl -fsSL "https://book.play.dev.cardano.org/environments/${net}/${f}" -o "$STAGE/cardano-configs/${net}/${f}"
             done
+            node -e '
+              const fs = require("fs");
+              const p = process.argv[1];
+              const raw = JSON.parse(fs.readFileSync(p, "utf8"));
+              let out = raw;
+              if (raw && raw.Version === 2 && raw.Configuration) {
+                const c = raw.Configuration;
+                const ldb = c.Storage?.LedgerDB || {};
+                const snap = ldb.Snapshots || {};
+                const tf = c.HermodTracing?.TraceOptionForwarder || {};
+                out = {
+                  ...(c.Protocol || {}),
+                  Protocol: "Cardano",
+                  MinNodeVersion: "11.1.0",
+                  ConsensusMode: c.Consensus?.ConsensusMode || "GenesisMode",
+                  ExperimentalProtocolsEnabled: Boolean(c.Network?.ExperimentalProtocolsEnabled),
+                  ...(c.Testing || {}),
+                  "LastKnownBlockVersion-Major": 3,
+                  "LastKnownBlockVersion-Minor": 1,
+                  "LastKnownBlockVersion-Alt": 0,
+                  LedgerDB: {
+                    Backend: ldb.Backend || "V2InMemory",
+                    QueryBatchSize: ldb.QueryBatchSize || 100000,
+                    Snapshots: {
+                      NumOfDiskSnapshots: snap.NumOfDiskSnapshots ?? 2,
+                      SlotOffset: snap.SlotOffset ?? snap.Offset ?? 0,
+                      SnapshotInterval: snap.SnapshotInterval ?? snap.Interval ?? 17280,
+                    },
+                  },
+                  TraceOptionForwarder: {
+                    connQueueSize: tf.connQueueSize ?? 64,
+                    disconnQueueSize: tf.disconnQueueSize ?? tf.queueSize ?? 128,
+                    maxReconnectDelay: tf.maxReconnectDelay ?? 30,
+                  },
+                  TraceOptionMetricsPrefix: c.HermodTracing?.TraceOptionMetricsPrefix || "cardano.node.metrics.",
+                  TraceOptionResourceFrequency: c.HermodTracing?.TraceOptionResourceFrequency ?? 1000,
+                  TraceOptions: c.HermodTracing?.TraceOptions || {},
+                };
+                fs.writeFileSync(p, JSON.stringify(out, null, 2) + "\n");
+              }
+              if (out.ByronGenesisFile !== "byron-genesis.json") {
+                throw new Error("Expected v1 ByronGenesisFile in " + p);
+              }
+              console.log("Verified v1 Cardano config:", p, "ByronGenesisFile=", out.ByronGenesisFile);
+            ' "$STAGE/cardano-configs/${net}/config.json"
           done
           rm -rf /tmp/cardano-extract
           ARCHIVE="sovereign-mesh-phase1-cardano-node-linux-amd64-${TAG}.tar.gz"
@@ -188,6 +235,18 @@ jobs:
               chown -R "${HOST_UID}:${HOST_GID}" /out
             '
           rm -rf /tmp/dbsync-extract
+          for dtool in cardano-db-sync cardano-db-tool; do
+            if [ ! -f "$STAGE/${dtool}.elf" ]; then
+              mv "$STAGE/${dtool}" "$STAGE/${dtool}.elf"
+              printf '%s\n' \
+                '#!/bin/sh' \
+                'DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"' \
+                'export PATH="$DIR:$PATH"' \
+                "exec \"\$DIR/${dtool}.elf\" \"\$@\"" \
+                > "$STAGE/${dtool}"
+              chmod 0755 "$STAGE/${dtool}" "$STAGE/${dtool}.elf"
+            fi
+          done
 
           # Build natively relocatable PostgreSQL 16.16 (Ubuntu 20.04 GLIBC 2.31, bundled tzdata) + libnss_wrapper inside Evernode Sashimono image
           docker run --rm --user 0:0 --entrypoint /bin/bash \
@@ -314,6 +373,9 @@ jobs:
                 PGPASSWORD=testpass123 PGSSLMODE=require /bins/psql -h 127.0.0.1 -p 15432 -U meshpg -d cexplorer -c "DO \$\$ BEGIN PERFORM 1; END \$\$;"
                 /bins/pg_ctl -D "$PG_TEST/data" -m fast -w stop >/dev/null
                 test -f /bins/cardano-configs/preview/config.json
+                test -f /bins/cardano-configs/preview/checkpoints.json
+                test -f /bins/cardano-configs/preview/peer-snapshot.json
+                node -e '\''const c=JSON.parse(require("fs").readFileSync("/bins/cardano-configs/preview/config.json","utf8")); if (c.ByronGenesisFile!=="byron-genesis.json") process.exit(1);'\''
                 test -f /bins/midnight-res/res/cfg/preview.toml
                 test -f /bins/midnight-indexer-config/config.yaml
                 test -d /bins/cardano-dbsync-schema

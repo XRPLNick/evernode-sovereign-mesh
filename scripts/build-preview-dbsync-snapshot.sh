@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build, Sashimono-verify (UID 10000:0, 5 GiB RAM, 64 MB /dev/shm), and publish a
+# Build, Sashimono-verify (UID mapped, 5 GiB RAM, 64 MB /dev/shm), and publish a
 # SHA-256-verified Cardano Preview cardano-db-sync 13.8.0.0 (cexplorer + lstate) snapshot
 # for Evernode Sovereign Mesh v3.3.0 zero-compromise local Midnight Partner-Chain nodes.
 set -euo pipefail
@@ -8,6 +8,7 @@ TAG="${TAG:-v3.3.0}"
 REPO="${REPO:-XRPLNick/evernode-sovereign-mesh}"
 BUILD_DIR="${1:-/var/tmp/smesh-dbsync-build}"
 RELEASE_BASE="https://github.com/${REPO}/releases/download/${TAG}"
+SASHIMONO_IMAGE="docker.io/evernode/sashimono:hp.latest-ubt.20.04-njs.20"
 PG_PORT=15433
 PG_USER="meshpg"
 PG_PASS="smesh_local_build_pass_330"
@@ -34,7 +35,7 @@ for pack in \
 done
 chmod 0755 "$BINS"/{bitcoind,mithril-client,cardano-node,cardano-cli,cardano-db-sync,cardano-db-tool,midnight-node,indexer-standalone,postgres,initdb,pg_ctl,psql,pg_isready,pg_dump,pg_restore} 2>/dev/null || true
 
-# 2. Ensure Cardano Preview configs (including checkpoints.json & peer-snapshot.json)
+# 2. Ensure Cardano Preview configs (all 8 files) and normalize v2 -> v1 flat schema for cardano-node 11.1.3 & cardano-db-sync 13.8.0.0
 for f in config.json topology.json byron-genesis.json shelley-genesis.json alonzo-genesis.json conway-genesis.json checkpoints.json peer-snapshot.json; do
   if [ ! -f "$BUILD_DIR/cardano/config/$f" ]; then
     if [ -f "$BINS/cardano-configs/preview/$f" ]; then
@@ -44,6 +45,50 @@ for f in config.json topology.json byron-genesis.json shelley-genesis.json alonz
     fi
   fi
 done
+
+node -e '
+const fs = require("fs");
+const p = process.argv[1];
+const raw = JSON.parse(fs.readFileSync(p, "utf8"));
+if (raw && raw.Version === 2 && raw.Configuration) {
+  const c = raw.Configuration;
+  const ldb = c.Storage?.LedgerDB || {};
+  const snap = ldb.Snapshots || {};
+  const tf = c.HermodTracing?.TraceOptionForwarder || {};
+  const v1 = {
+    ...(c.Protocol || {}),
+    Protocol: "Cardano",
+    MinNodeVersion: "11.1.0",
+    ConsensusMode: c.Consensus?.ConsensusMode || "GenesisMode",
+    ExperimentalProtocolsEnabled: Boolean(c.Network?.ExperimentalProtocolsEnabled),
+    ...(c.Testing || {}),
+    "LastKnownBlockVersion-Major": 3,
+    "LastKnownBlockVersion-Minor": 1,
+    "LastKnownBlockVersion-Alt": 0,
+    LedgerDB: {
+      Backend: ldb.Backend || "V2InMemory",
+      QueryBatchSize: ldb.QueryBatchSize || 100000,
+      Snapshots: {
+        NumOfDiskSnapshots: snap.NumOfDiskSnapshots ?? 2,
+        SlotOffset: snap.SlotOffset ?? snap.Offset ?? 0,
+        SnapshotInterval: snap.SnapshotInterval ?? snap.Interval ?? 17280,
+      },
+    },
+    TraceOptionForwarder: {
+      connQueueSize: tf.connQueueSize ?? 64,
+      disconnQueueSize: tf.disconnQueueSize ?? tf.queueSize ?? 128,
+      maxReconnectDelay: tf.maxReconnectDelay ?? 30,
+    },
+    TraceOptionMetricsPrefix: c.HermodTracing?.TraceOptionMetricsPrefix || "cardano.node.metrics.",
+    TraceOptionResourceFrequency: c.HermodTracing?.TraceOptionResourceFrequency ?? 1000,
+    TraceOptions: c.HermodTracing?.TraceOptions || {},
+  };
+  fs.writeFileSync(p, JSON.stringify(v1, null, 2) + "\n");
+  console.log("[dbsync-builder] Normalized Preview config.json from schema v2 -> v1 (cardano-node 11.1.3 / db-sync 13.8.0.0)");
+} else {
+  console.log("[dbsync-builder] Preview config.json already v1 (ByronGenesisFile=" + raw.ByronGenesisFile + ")");
+}
+' "$BUILD_DIR/cardano/config/config.json"
 
 # 3. Bootstrap Cardano Preview DB via Mithril SPO-STM + IOG ancillary ledger state
 if [ ! -f "$BUILD_DIR/cardano/mithril-done" ]; then
@@ -55,65 +100,100 @@ if [ ! -f "$BUILD_DIR/cardano/mithril-done" ]; then
   touch "$BUILD_DIR/cardano/mithril-done"
 fi
 
-CARDANO_PID=""
-DBSYNC_PID=""
-cleanup() {
-  set +e
-  [ -n "$DBSYNC_PID" ] && kill -INT "$DBSYNC_PID" 2>/dev/null && wait "$DBSYNC_PID" 2>/dev/null
-  [ -n "$CARDANO_PID" ] && kill -INT "$CARDANO_PID" 2>/dev/null && wait "$CARDANO_PID" 2>/dev/null
-  "$BINS/pg_ctl" -D "$BUILD_DIR/dbsync/pgdata" -m fast -w stop >/dev/null 2>&1 || true
-}
-trap cleanup EXIT
-
-# 4. Launch local cardano-node 11.1.3 on Preview and wait for 100% tip
-rm -f "$BUILD_DIR/cardano/node.socket"
-log "Starting local cardano-node 11.1.3 (Preview)..."
-"$BINS/cardano-node" run +RTS -N4 -M3072m -RTS \
-  --topology "$BUILD_DIR/cardano/config/topology.json" \
-  --database-path "$BUILD_DIR/cardano/db" \
-  --socket-path "$BUILD_DIR/cardano/node.socket" \
-  --config "$BUILD_DIR/cardano/config/config.json" \
-  --host-addr 127.0.0.1 --port 13001 > "$BUILD_DIR/cardano-node.log" 2>&1 &
-CARDANO_PID=$!
-
-CARDANO_TIP_BLOCK=0
-for i in $(seq 1 180); do
-  if [ -S "$BUILD_DIR/cardano/node.socket" ]; then
-    TIP_JSON="$(CARDANO_NODE_SOCKET_PATH="$BUILD_DIR/cardano/node.socket" "$BINS/cardano-cli" query tip --testnet-magic 2 2>/dev/null || true)"
-    SYNC_PCT="$(echo "$TIP_JSON" | jq -r '.syncProgress // "0"' 2>/dev/null || echo "0")"
-    CARDANO_TIP_BLOCK="$(echo "$TIP_JSON" | jq -r '.block // 0' 2>/dev/null || echo "0")"
-    log "cardano-node preview tip: block=${CARDANO_TIP_BLOCK} sync=${SYNC_PCT}%"
-    if awk "BEGIN { exit !($SYNC_PCT >= 99.90 && $CARDANO_TIP_BLOCK > 1000000) }"; then
-      break
-    fi
-  fi
-  sleep 5
-done
-
-# 5. Start fast-build PostgreSQL 16 (TLS + mmap) and sync cardano-db-sync 13.8.0.0 to Preview tip
-if [ ! -f "$BUILD_DIR/dbsync/ssl/server.crt" ]; then
-  openssl req -new -x509 -days 365 -nodes \
-    -out "$BUILD_DIR/dbsync/ssl/server.crt" -keyout "$BUILD_DIR/dbsync/ssl/server.key" \
-    -subj "/CN=127.0.0.1" 2>/dev/null
-  chmod 0600 "$BUILD_DIR/dbsync/ssl/server.key"
-fi
-
+# Clean any partial pgdata from a prior interrupted attempt
 if [ ! -f "$BUILD_DIR/dbsync/pgdata/PG_VERSION" ]; then
-  printf "%s\n" "$PG_PASS" > "$BUILD_DIR/dbsync/.pgpw"
-  chmod 0600 "$BUILD_DIR/dbsync/.pgpw"
-  "$BINS/initdb" -D "$BUILD_DIR/dbsync/pgdata" -U "$PG_USER" --pwfile="$BUILD_DIR/dbsync/.pgpw" \
-    --auth-local=trust --auth-host=scram-sha-256 --encoding=UTF8 --locale=C >/dev/null
-  rm -f "$BUILD_DIR/dbsync/.pgpw"
+  rm -rf "$BUILD_DIR/dbsync/pgdata" && mkdir -p "$BUILD_DIR/dbsync/pgdata"
 fi
 
-cat > "$BUILD_DIR/dbsync/pgdata/postgresql.conf" <<EOF
-listen_addresses = '127.0.0.1'
+# 4-6. Run cardano-node 11.1.3 + fast-build PostgreSQL 16.16 + cardano-db-sync 13.8.0.0 + pg_dump inside Sashimono Ubuntu 20.04
+if [ ! -f "$BUILD_DIR/stage/cexplorer.dump" ] || [ ! -s "$BUILD_DIR/dbsync-tip-block.txt" ]; then
+  log "=== Fast-Building Cardano Preview DB-Sync 13.8.0.0 Snapshot inside Sashimono Ubuntu 20.04 (full CPU/RAM) ==="
+  podman run --rm --userns=keep-id --shm-size=2g \
+    -v "$BUILD_DIR:/work:Z" \
+    -e HOME=/tmp \
+    -e SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+    -e PG_PORT="$PG_PORT" \
+    -e PG_USER="$PG_USER" \
+    -e PG_PASS="$PG_PASS" \
+    -e PG_DB="$PG_DB" \
+    --entrypoint /bin/bash \
+    "$SASHIMONO_IMAGE" -c '
+      set -euo pipefail
+      BINS=/work/bin
+      export PATH="$BINS:$PATH"
+      CARDANO_PID=""
+      DBSYNC_PID=""
+      log() { echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] [dbsync-fastbuild] $*"; }
+      cleanup() {
+        set +e
+        [ -n "$DBSYNC_PID" ] && kill -INT "$DBSYNC_PID" 2>/dev/null && wait "$DBSYNC_PID" 2>/dev/null
+        [ -n "$CARDANO_PID" ] && kill -INT "$CARDANO_PID" 2>/dev/null && wait "$CARDANO_PID" 2>/dev/null
+        "$BINS/pg_ctl" -D /work/dbsync/pgdata -m fast -w stop >/dev/null 2>&1 || true
+      }
+      trap cleanup EXIT
+
+      rm -f /work/cardano/node.socket /work/dbsync/pgdata/postmaster.pid
+      log "Starting local cardano-node 11.1.3 (Preview)..."
+      (
+        cd /work/cardano/config
+        exec "$BINS/cardano-node" run +RTS -N4 -M3072m -RTS \
+          --topology /work/cardano/config/topology.json \
+          --database-path /work/cardano/db \
+          --socket-path /work/cardano/node.socket \
+          --config /work/cardano/config/config.json \
+          --host-addr 127.0.0.1 --port 13001
+      ) > /work/cardano-node.log 2>&1 &
+      CARDANO_PID=$!
+
+      CARDANO_TIP_BLOCK=0
+      for i in $(seq 1 180); do
+        if ! kill -0 "$CARDANO_PID" 2>/dev/null; then
+          log "ERROR: cardano-node exited! Last 40 log lines:"
+          tail -n 40 /work/cardano-node.log >&2
+          exit 1
+        fi
+        if [ -S /work/cardano/node.socket ]; then
+          TIP_JSON="$(CARDANO_NODE_SOCKET_PATH=/work/cardano/node.socket "$BINS/cardano-cli" query tip --testnet-magic 2 2>/dev/null || echo "{}")"
+          PARSED="$(echo "$TIP_JSON" | node -e "const d=JSON.parse(require(\"fs\").readFileSync(0,\"utf8\")||\"{}\"); console.log((d.block||0)+\" \"+(d.syncProgress||\"0\"))" 2>/dev/null || echo "0 0")"
+          CARDANO_TIP_BLOCK="$(echo "$PARSED" | awk "{print \$1}")"
+          SYNC_PCT="$(echo "$PARSED" | awk "{print \$2}")"
+          log "cardano-node preview tip: block=${CARDANO_TIP_BLOCK} sync=${SYNC_PCT}%"
+          if awk "BEGIN { exit !($SYNC_PCT >= 99.90 && $CARDANO_TIP_BLOCK > 1000000) }"; then
+            break
+          fi
+        fi
+        sleep 5
+      done
+      if [ "$CARDANO_TIP_BLOCK" -le 1000000 ]; then
+        log "ERROR: cardano-node failed to reach Preview tip (block=${CARDANO_TIP_BLOCK})"
+        tail -n 40 /work/cardano-node.log >&2
+        exit 1
+      fi
+
+      if [ ! -f /work/dbsync/ssl/server.crt ]; then
+        openssl req -new -x509 -days 365 -nodes \
+          -out /work/dbsync/ssl/server.crt -keyout /work/dbsync/ssl/server.key \
+          -subj "/CN=127.0.0.1" 2>/dev/null
+        chmod 0600 /work/dbsync/ssl/server.key
+      fi
+
+      if [ ! -f /work/dbsync/pgdata/PG_VERSION ]; then
+        chmod 0700 /work/dbsync/pgdata
+        printf "%s\n" "$PG_PASS" > /work/dbsync/.pgpw
+        chmod 0600 /work/dbsync/.pgpw
+        "$BINS/initdb" -D /work/dbsync/pgdata -U "$PG_USER" --pwfile=/work/dbsync/.pgpw \
+          --auth-local=trust --auth-host=scram-sha-256 --encoding=UTF8 --locale=C >/dev/null
+        rm -f /work/dbsync/.pgpw
+      fi
+
+      cat > /work/dbsync/pgdata/postgresql.conf <<EOF
+listen_addresses = '\''127.0.0.1'\''
 port = ${PG_PORT}
-unix_socket_directories = '${BUILD_DIR}/dbsync/pgrun'
+unix_socket_directories = '\''/work/dbsync/pgrun'\''
 max_connections = 64
 ssl = on
-ssl_cert_file = '${BUILD_DIR}/dbsync/ssl/server.crt'
-ssl_key_file = '${BUILD_DIR}/dbsync/ssl/server.key'
+ssl_cert_file = '\''/work/dbsync/ssl/server.crt'\''
+ssl_key_file = '\''/work/dbsync/ssl/server.key'\''
 dynamic_shared_memory_type = mmap
 max_parallel_workers_per_gather = 4
 shared_buffers = 4GB
@@ -126,23 +206,23 @@ synchronous_commit = off
 full_page_writes = off
 autovacuum = on
 EOF
-cat > "$BUILD_DIR/dbsync/pgdata/pg_hba.conf" <<EOF
+      cat > /work/dbsync/pgdata/pg_hba.conf <<EOF
 local all all trust
 hostssl all all 127.0.0.1/32 scram-sha-256
 host all all 127.0.0.1/32 scram-sha-256
 EOF
-chmod 0600 "$BUILD_DIR/dbsync/pgdata/postgresql.conf" "$BUILD_DIR/dbsync/pgdata/pg_hba.conf"
+      chmod 0600 /work/dbsync/pgdata/postgresql.conf /work/dbsync/pgdata/pg_hba.conf
 
-"$BINS/pg_ctl" -D "$BUILD_DIR/dbsync/pgdata" -l "$BUILD_DIR/postgres.log" -w -t 60 start
-PGPASSWORD="$PG_PASS" PGSSLMODE=require "$BINS/psql" -h 127.0.0.1 -p "$PG_PORT" -U "$PG_USER" -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='${PG_DB}'" | grep -q 1 || \
-  PGPASSWORD="$PG_PASS" PGSSLMODE=require "$BINS/psql" -h 127.0.0.1 -p "$PG_PORT" -U "$PG_USER" -d postgres -c "CREATE DATABASE ${PG_DB};"
+      "$BINS/pg_ctl" -D /work/dbsync/pgdata -l /work/postgres.log -w -t 60 start
+      PGPASSWORD="$PG_PASS" PGSSLMODE=require "$BINS/psql" -h 127.0.0.1 -p "$PG_PORT" -U "$PG_USER" -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='\''${PG_DB}'\''" | grep -q 1 || \
+        PGPASSWORD="$PG_PASS" PGSSLMODE=require "$BINS/psql" -h 127.0.0.1 -p "$PG_PORT" -U "$PG_USER" -d postgres -c "CREATE DATABASE ${PG_DB};"
 
-cat > "$BUILD_DIR/dbsync/db-sync-config.json" <<EOF
+      cat > /work/dbsync/db-sync-config.json <<EOF
 {
   "NetworkName": "Preview",
   "EnableLogging": true,
   "EnableLogMetrics": false,
-  "NodeConfigFile": "${BUILD_DIR}/cardano/config/config.json",
+  "NodeConfigFile": "/work/cardano/config/config.json",
   "minSeverity": "Info",
   "TurnOnLogMetrics": false,
   "TurnOnLogging": true,
@@ -153,73 +233,76 @@ cat > "$BUILD_DIR/dbsync/db-sync-config.json" <<EOF
   "options": { "mapBackends": {}, "mapSubtrace": {} }
 }
 EOF
-printf "127.0.0.1:%s:%s:%s:%s\n" "$PG_PORT" "$PG_DB" "$PG_USER" "$PG_PASS" > "$BUILD_DIR/dbsync/pgpass"
-chmod 0600 "$BUILD_DIR/dbsync/pgpass"
+      printf "127.0.0.1:%s:%s:%s:%s\n" "$PG_PORT" "$PG_DB" "$PG_USER" "$PG_PASS" > /work/dbsync/pgpass
+      chmod 0600 /work/dbsync/pgpass
 
-log "Starting cardano-db-sync 13.8.0.0 to index Cardano Preview into PostgreSQL..."
-PGPASSFILE="$BUILD_DIR/dbsync/pgpass" PGSSLMODE=require \
-  "$BINS/cardano-db-sync" +RTS -N8 -I0 -A64m -M4096m -RTS \
-  --config "$BUILD_DIR/dbsync/db-sync-config.json" \
-  --socket-path "$BUILD_DIR/cardano/node.socket" \
-  --state-dir "$BUILD_DIR/dbsync/lstate" \
-  --schema-dir "$BINS/cardano-dbsync-schema" > "$BUILD_DIR/cardano-db-sync.log" 2>&1 &
-DBSYNC_PID=$!
+      log "Starting cardano-db-sync 13.8.0.0 to index Cardano Preview into PostgreSQL 16.16..."
+      PGPASSFILE=/work/dbsync/pgpass PGSSLMODE=require \
+        "$BINS/cardano-db-sync" +RTS -N8 -I0 -A64m -M4096m -RTS \
+        --config /work/dbsync/db-sync-config.json \
+        --socket-path /work/cardano/node.socket \
+        --state-dir /work/dbsync/lstate \
+        --schema-dir "$BINS/cardano-dbsync-schema" > /work/cardano-db-sync.log 2>&1 &
+      DBSYNC_PID=$!
 
-DBSYNC_BLOCK=0
-while true; do
-  if ! kill -0 "$DBSYNC_PID" 2>/dev/null; then
-    log "ERROR: cardano-db-sync exited unexpectedly! Last 40 log lines:"
-    tail -n 40 "$BUILD_DIR/cardano-db-sync.log" >&2
-    exit 1
-  fi
-  TIP_JSON="$(CARDANO_NODE_SOCKET_PATH="$BUILD_DIR/cardano/node.socket" "$BINS/cardano-cli" query tip --testnet-magic 2 2>/dev/null || true)"
-  CARDANO_TIP_BLOCK="$(echo "$TIP_JSON" | jq -r '.block // 0' 2>/dev/null || echo "$CARDANO_TIP_BLOCK")"
-  DBSYNC_BLOCK="$(PGPASSWORD="$PG_PASS" PGSSLMODE=require "$BINS/psql" -h 127.0.0.1 -p "$PG_PORT" -U "$PG_USER" -d "$PG_DB" -tAc "SELECT COALESCE(MAX(block_no), 0) FROM block;" 2>/dev/null || echo "0")"
-  DBSYNC_BLOCK="${DBSYNC_BLOCK:-0}"
-  PCT="$(awk "BEGIN { if ($CARDANO_TIP_BLOCK > 0) printf \"%.2f\", ($DBSYNC_BLOCK / $CARDANO_TIP_BLOCK) * 100; else print \"0.00\" }")"
-  PG_MB="$(du -sm "$BUILD_DIR/dbsync/pgdata" | awk '{print $1}')"
-  log "cardano-db-sync progress: block=${DBSYNC_BLOCK}/${CARDANO_TIP_BLOCK} (${PCT}%) pgdata=${PG_MB}MB"
-  if [ "$CARDANO_TIP_BLOCK" -gt 1000000 ] && [ $((CARDANO_TIP_BLOCK - DBSYNC_BLOCK)) -le 20 ]; then
-    log "✓ cardano-db-sync reached Cardano Preview tip (${DBSYNC_BLOCK}/${CARDANO_TIP_BLOCK})!"
-    break
-  fi
-  sleep 30
-done
+      DBSYNC_BLOCK=0
+      while true; do
+        if ! kill -0 "$DBSYNC_PID" 2>/dev/null; then
+          log "ERROR: cardano-db-sync exited unexpectedly! Last 40 log lines:"
+          tail -n 40 /work/cardano-db-sync.log >&2
+          exit 1
+        fi
+        TIP_JSON="$(CARDANO_NODE_SOCKET_PATH=/work/cardano/node.socket "$BINS/cardano-cli" query tip --testnet-magic 2 2>/dev/null || echo "{}")"
+        CUR_TIP="$(echo "$TIP_JSON" | node -e "const d=JSON.parse(require(\"fs\").readFileSync(0,\"utf8\")||\"{}\"); console.log(d.block||0)" 2>/dev/null || echo 0)"
+        [ "$CUR_TIP" -gt 0 ] && CARDANO_TIP_BLOCK="$CUR_TIP"
+        DBSYNC_BLOCK="$(PGPASSWORD="$PG_PASS" PGSSLMODE=require "$BINS/psql" -h 127.0.0.1 -p "$PG_PORT" -U "$PG_USER" -d "$PG_DB" -tAc "SELECT COALESCE(MAX(block_no), 0) FROM block;" 2>/dev/null || echo "0")"
+        DBSYNC_BLOCK="${DBSYNC_BLOCK:-0}"
+        PCT="$(awk "BEGIN { if ($CARDANO_TIP_BLOCK > 0) printf \"%.2f\", ($DBSYNC_BLOCK / $CARDANO_TIP_BLOCK) * 100; else print \"0.00\" }")"
+        PG_MB="$(du -sm /work/dbsync/pgdata | awk "{print \$1}")"
+        log "cardano-db-sync progress: block=${DBSYNC_BLOCK}/${CARDANO_TIP_BLOCK} (${PCT}%) pgdata=${PG_MB}MB"
+        if [ "$CARDANO_TIP_BLOCK" -gt 1000000 ] && [ $((CARDANO_TIP_BLOCK - DBSYNC_BLOCK)) -le 20 ]; then
+          log "✓ cardano-db-sync reached Cardano Preview tip (${DBSYNC_BLOCK}/${CARDANO_TIP_BLOCK})!"
+          break
+        fi
+        sleep 30
+      done
 
-# 6. Stop cardano-db-sync cleanly so lstate flushes, tune hot tables, dump cexplorer.dump
-kill -INT "$DBSYNC_PID"
-wait "$DBSYNC_PID" || true
-DBSYNC_PID=""
+      kill -INT "$DBSYNC_PID"
+      wait "$DBSYNC_PID" || true
+      DBSYNC_PID=""
 
-log "Applying Midnight hot-table autovacuum tuning + ANALYZE + CHECKPOINT..."
-PGPASSWORD="$PG_PASS" PGSSLMODE=require "$BINS/psql" -h 127.0.0.1 -p "$PG_PORT" -U "$PG_USER" -d "$PG_DB" -v ON_ERROR_STOP=1 -c "
-  ALTER TABLE IF EXISTS block SET (autovacuum_analyze_scale_factor = 0.01);
-  ALTER TABLE IF EXISTS tx SET (autovacuum_analyze_scale_factor = 0.01);
-  ALTER TABLE IF EXISTS tx_out SET (autovacuum_analyze_scale_factor = 0.01);
-  ALTER TABLE IF EXISTS tx_in SET (autovacuum_analyze_scale_factor = 0.01);
-  ALTER TABLE IF EXISTS ma_tx_out SET (autovacuum_analyze_scale_factor = 0.01);
-  ALTER TABLE IF EXISTS datum SET (autovacuum_analyze_scale_factor = 0.01);
-  ANALYZE;
-  CHECKPOINT;
-"
+      log "Applying Midnight hot-table autovacuum tuning + ANALYZE + CHECKPOINT..."
+      PGPASSWORD="$PG_PASS" PGSSLMODE=require "$BINS/psql" -h 127.0.0.1 -p "$PG_PORT" -U "$PG_USER" -d "$PG_DB" -v ON_ERROR_STOP=1 -c "
+        ALTER TABLE IF EXISTS block SET (autovacuum_analyze_scale_factor = 0.01);
+        ALTER TABLE IF EXISTS tx SET (autovacuum_analyze_scale_factor = 0.01);
+        ALTER TABLE IF EXISTS tx_out SET (autovacuum_analyze_scale_factor = 0.01);
+        ALTER TABLE IF EXISTS tx_in SET (autovacuum_analyze_scale_factor = 0.01);
+        ALTER TABLE IF EXISTS ma_tx_out SET (autovacuum_analyze_scale_factor = 0.01);
+        ALTER TABLE IF EXISTS datum SET (autovacuum_analyze_scale_factor = 0.01);
+        ANALYZE;
+        CHECKPOINT;
+      "
 
-log "Dumping cexplorer.dump (pg_dump -Fc --no-owner --no-privileges)..."
-rm -rf "$BUILD_DIR/stage" && mkdir -p "$BUILD_DIR/stage"
-PGPASSWORD="$PG_PASS" PGSSLMODE=require "$BINS/pg_dump" -Fc --no-owner --no-privileges \
-  -h 127.0.0.1 -p "$PG_PORT" -U "$PG_USER" -d "$PG_DB" -f "$BUILD_DIR/stage/cexplorer.dump"
-cp -a "$BUILD_DIR/dbsync/lstate" "$BUILD_DIR/stage/lstate"
-log "Dump size: $(du -sh "$BUILD_DIR/stage/cexplorer.dump" | awk '{print $1}')"
+      log "Dumping cexplorer.dump (pg_dump -Fc --no-owner --no-privileges)..."
+      rm -rf /work/stage && mkdir -p /work/stage
+      PGPASSWORD="$PG_PASS" PGSSLMODE=require "$BINS/pg_dump" -Fc --no-owner --no-privileges \
+        -h 127.0.0.1 -p "$PG_PORT" -U "$PG_USER" -d "$PG_DB" -f /work/stage/cexplorer.dump
+      cp -a /work/dbsync/lstate /work/stage/lstate
+      echo "$DBSYNC_BLOCK" > /work/dbsync-tip-block.txt
+      log "Dump size: $(du -sh /work/stage/cexplorer.dump | awk "{print \$1}") (block=${DBSYNC_BLOCK})"
 
-# 7. Switch Postgres to container tuning & stop host processes before local Sashimono Podman 5 GiB gate
-kill -INT "$CARDANO_PID"
-wait "$CARDANO_PID" || true
-CARDANO_PID=""
-"$BINS/pg_ctl" -D "$BUILD_DIR/dbsync/pgdata" -m fast -w stop
+      kill -INT "$CARDANO_PID"
+      wait "$CARDANO_PID" || true
+      CARDANO_PID=""
+      "$BINS/pg_ctl" -D /work/dbsync/pgdata -m fast -w stop
+      trap - EXIT
+    '
+fi
 
-log "=== Running End-to-End Sashimono Podman Gate (UID 10000:0, 5 GiB RAM, 64 MB /dev/shm) ==="
-chmod -R a+rwX "$BUILD_DIR/cardano" "$BUILD_DIR/dbsync" "$BUILD_DIR/midnight" "$BUILD_DIR/midnight-indexer"
+DBSYNC_BLOCK="$(cat "$BUILD_DIR/dbsync-tip-block.txt" 2>/dev/null || echo 0)"
+log "=== Running End-to-End Sashimono Podman Gate (5 GiB RAM, 64 MB /dev/shm) ==="
 chmod 0700 "$BUILD_DIR/dbsync/pgdata" "$BUILD_DIR/dbsync/ssl"
-chmod 0600 "$BUILD_DIR/dbsync/ssl/server.key" "$BUILD_DIR/dbsync/pgpass"
+chmod 0600 "$BUILD_DIR/dbsync/ssl/server.key"
 
 # Switch postgresql.conf to container RAM budget (256MB shared_buffers, fsync=on, max_parallel_workers_per_gather=0)
 cat > "$BUILD_DIR/dbsync/pgdata/postgresql.conf" <<EOF
@@ -259,26 +342,29 @@ cat > "$BUILD_DIR/dbsync/db-sync-config-podman.json" <<EOF
 }
 EOF
 printf "127.0.0.1:15432:%s:%s:%s\n" "$PG_DB" "$PG_USER" "$PG_PASS" > "$BUILD_DIR/dbsync/pgpass-podman"
-chmod 0600 "$BUILD_DIR/dbsync/pgpass-podman"
+chmod 0600 "$BUILD_DIR/dbsync/pgpass-podman" "$BUILD_DIR/dbsync/pgdata/postgresql.conf"
 
-# Run inside Sashimono container with UID mapping (--userns=keep-id maps host user cleanly to writable volume;
-# inside container we run with 5 GiB cgroup cap and 64 MB /dev/shm to match Evernode public hosts!).
+# Run full 5-process Midnight Partner-Chain stack inside 5 GiB / 64 MB shm Sashimono container (zero curl dependency; uses Node.js 20 fetch!)
 podman run --rm --userns=keep-id --memory=5g --shm-size=64m \
   -v "$BUILD_DIR:/work:Z" \
   -e HOME=/tmp \
   -e SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
   --entrypoint /bin/bash \
-  docker.io/evernode/sashimono:hp.latest-ubt.20.04-njs.20 -c '
+  "$SASHIMONO_IMAGE" -c '
     set -euo pipefail
     BINS=/work/bin
+    export PATH="$BINS:$PATH"
     rm -f /work/cardano/node.socket /work/dbsync/pgdata/postmaster.pid
     "$BINS/pg_ctl" -D /work/dbsync/pgdata -l /work/podman-pg.log -w -t 60 start
-    "$BINS/cardano-node" run +RTS -N2 -M1536m -RTS \
-      --topology /work/cardano/config/topology.json \
-      --database-path /work/cardano/db \
-      --socket-path /work/cardano/node.socket \
-      --config /work/cardano/config/config.json \
-      --host-addr 127.0.0.1 --port 13001 > /work/podman-cardano.log 2>&1 &
+    (
+      cd /work/cardano/config
+      exec "$BINS/cardano-node" run +RTS -N2 -M1536m -RTS \
+        --topology /work/cardano/config/topology.json \
+        --database-path /work/cardano/db \
+        --socket-path /work/cardano/node.socket \
+        --config /work/cardano/config/config.json \
+        --host-addr 127.0.0.1 --port 13001
+    ) > /work/podman-cardano.log 2>&1 &
     CPID=$!
     for i in $(seq 1 90); do
       [ -S /work/cardano/node.socket ] && break
@@ -293,60 +379,86 @@ podman run --rm --userns=keep-id --memory=5g --shm-size=64m \
     DPID=$!
 
     MID_T0=$(date +%s)
-    cd "$BINS/midnight-res"
-    CFG_PRESET=preview \
-    VALIDATOR=false \
-    CARDANO_SECURITY_PARAMETER=432 \
-    CARDANO_ACTIVE_SLOTS_COEFF=0.05 \
-    BASE_PATH=/work/midnight \
-    RPC_PORT=19944 \
-    LANDLOCK=false \
-    SHOW_CONFIG=false \
-    SHOW_SECRETS=false \
-    STORAGE_CACHE_SIZE=25000 \
-    TRIE_CACHE_SIZE=67108864 \
-    DB_SYNC_POSTGRES_CONNECTION_STRING="postgres://meshpg:smesh_local_build_pass_330@127.0.0.1:15432/cexplorer" \
-    APPEND_ARGS="--rpc-port 19944 --port 30333 --db-cache 128 --no-mdns --rpc-cors all --state-pruning 256 --blocks-pruning 256 --trie-cache-size 67108864 --no-prometheus --bootnodes /dns/bootnode-1.preview.midnight.network/tcp/30333/ws/p2p/12D3KooWK66i7dtGVNSwDh9tTeqov1q6LSdWsRLJvTyzTCaywYgK --bootnodes /dns/bootnode-2.preview.midnight.network/tcp/30333/ws/p2p/12D3KooWHqFfXFwb7WW4jwR8pr4BEf562v5M6c8K3CXAJq4Wx6ym" \
-      "$BINS/midnight-node" > /work/podman-midnight.log 2>&1 &
+    (
+      cd "$BINS/midnight-res"
+      exec env \
+        CFG_PRESET=preview \
+        VALIDATOR=false \
+        CARDANO_SECURITY_PARAMETER=432 \
+        CARDANO_ACTIVE_SLOTS_COEFF=0.05 \
+        BASE_PATH=/work/midnight \
+        RPC_PORT=19944 \
+        LANDLOCK=false \
+        SHOW_CONFIG=false \
+        SHOW_SECRETS=false \
+        STORAGE_CACHE_SIZE=25000 \
+        TRIE_CACHE_SIZE=67108864 \
+        DB_SYNC_POSTGRES_CONNECTION_STRING="postgres://meshpg:smesh_local_build_pass_330@127.0.0.1:15432/cexplorer" \
+        APPEND_ARGS="--rpc-port 19944 --port 30333 --db-cache 128 --no-mdns --rpc-cors all --state-pruning 256 --blocks-pruning 256 --trie-cache-size 67108864 --no-prometheus --bootnodes /dns/bootnode-1.preview.midnight.network/tcp/30333/ws/p2p/12D3KooWK66i7dtGVNSwDh9tTeqov1q6LSdWsRLJvTyzTCaywYgK --bootnodes /dns/bootnode-2.preview.midnight.network/tcp/30333/ws/p2p/12D3KooWHqFfXFwb7WW4jwR8pr4BEf562v5M6c8K3CXAJq4Wx6ym" \
+        "$BINS/midnight-node"
+    ) > /work/podman-midnight.log 2>&1 &
     MPID=$!
 
     mkdir -p /work/midnight-indexer/secrets
-    head -c 32 /dev/urandom | od -An -tx1 | tr -d " \n" > /work/midnight-indexer/secrets/indexer_secret
-    echo -n "dummy" > /work/midnight-indexer/secrets/blockfrost_id
-    chmod 0600 /work/midnight-indexer/secrets/*
+    node -e "const fs=require(\"fs\"),c=require(\"crypto\"); fs.writeFileSync(\"/work/midnight-indexer/secrets/indexer_secret\",c.randomBytes(32).toString(\"hex\"),{mode:0o600}); fs.writeFileSync(\"/work/midnight-indexer/secrets/blockfrost_id\",\"dummy\",{mode:0o600});"
     cp "$BINS/midnight-indexer-config/config.yaml" /work/midnight-indexer/config.yaml
 
-    # Wait up to 90s for midnight-node RPC
+    # Wait up to 90s for midnight-node RPC via Node.js fetch
     for i in $(seq 1 30); do
-      if curl -sf http://127.0.0.1:19944/health >/dev/null 2>&1; then break; fi
+      if node -e "fetch(\"http://127.0.0.1:19944/health\",{signal:AbortSignal.timeout(2000)}).then(r=>process.exit(r.ok||r.status===503?0:1)).catch(()=>process.exit(1))"; then
+        break
+      fi
       sleep 3
     done
 
-    cd /work/midnight-indexer
-    RUST_LOG=info \
-    APP__APPLICATION__NETWORK_ID=preview \
-    APP__INFRA__NODE__URL=ws://127.0.0.1:19944 \
-    APP__INFRA__SPO_NODE__URL=ws://127.0.0.1:19944 \
-    APP__INFRA__SPO_NODE__BLOCKFROST_ID_FILE=/work/midnight-indexer/secrets/blockfrost_id \
-    APP__INFRA__SECRET_FILE=/work/midnight-indexer/secrets/indexer_secret \
-    APP__INFRA__STORAGE__CNN_URL=/work/midnight-indexer/indexer.sqlite \
-    APP__INFRA__LEDGER_DB__CNN_URL=/work/midnight-indexer/ledger-db.sqlite \
-    APP__INFRA__API__ADDRESS=127.0.0.1 \
-    APP__INFRA__API__PORT=18088 \
-    APP__INFRA__API__CONTRACT_STATE_CACHE__MAX_CAPACITY=128MiB \
-      "$BINS/indexer-standalone" > /work/podman-indexer.log 2>&1 &
+    (
+      cd /work/midnight-indexer
+      exec env \
+        RUST_LOG=info \
+        APP__APPLICATION__NETWORK_ID=preview \
+        APP__INFRA__NODE__URL=ws://127.0.0.1:19944 \
+        APP__INFRA__SPO_NODE__URL=ws://127.0.0.1:19944 \
+        APP__INFRA__SPO_NODE__BLOCKFROST_ID_FILE=/work/midnight-indexer/secrets/blockfrost_id \
+        APP__INFRA__SECRET_FILE=/work/midnight-indexer/secrets/indexer_secret \
+        APP__INFRA__STORAGE__CNN_URL=/work/midnight-indexer/indexer.sqlite \
+        APP__INFRA__LEDGER_DB__CNN_URL=/work/midnight-indexer/ledger-db.sqlite \
+        APP__INFRA__API__ADDRESS=127.0.0.1 \
+        APP__INFRA__API__PORT=18088 \
+        APP__INFRA__API__CONTRACT_STATE_CACHE__MAX_CAPACITY=128MiB \
+        "$BINS/indexer-standalone"
+    ) > /work/podman-indexer.log 2>&1 &
     IPID=$!
 
     SYNCED_MID=0
     for tick in $(seq 1 720); do
-      HEALTH="$(curl -sS -X POST http://127.0.0.1:19944 -H "Content-Type: application/json" -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"system_health\",\"params\":[]}" 2>/dev/null || echo "{}")"
-      HEAD_H="$(curl -sS -X POST http://127.0.0.1:19944 -H "Content-Type: application/json" -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"chain_getHeader\",\"params\":[]}" 2>/dev/null || echo "{}")"
-      IDX_GQL="$(curl -sS -X POST http://127.0.0.1:18088/api/v4/graphql -H "Content-Type: application/json" -d "{\"query\":\"{ block { height } }\"}" 2>/dev/null || echo "{}")"
+      if ! kill -0 "$MPID" 2>/dev/null; then
+        echo "[podman-gate] ERROR: midnight-node exited! Last 40 lines:" >&2
+        tail -n 40 /work/podman-midnight.log >&2
+        break
+      fi
+      PROBE="$(node -e "
+        (async () => {
+          const post = async (url, body) => {
+            try {
+              const r = await fetch(url, { method: \"POST\", headers: { \"Content-Type\": \"application/json\" }, body: JSON.stringify(body), signal: AbortSignal.timeout(4000) });
+              return await r.json();
+            } catch { return {}; }
+          };
+          const h = await post(\"http://127.0.0.1:19944\", { jsonrpc: \"2.0\", id: 1, method: \"system_health\", params: [] });
+          const hd = await post(\"http://127.0.0.1:19944\", { jsonrpc: \"2.0\", id: 2, method: \"chain_getHeader\", params: [] });
+          const gql = await post(\"http://127.0.0.1:18088/api/v4/graphql\", { query: \"{ block { height } }\" });
+          const peers = h?.result?.peers ?? -1;
+          const syncing = h?.result?.isSyncing ?? true;
+          const best = parseInt(hd?.result?.number || \"0x0\", 16) || 0;
+          const idx = gql?.data?.block?.height ?? 0;
+          console.log([peers, syncing, best, idx].join(\" \"));
+        })();
+      " 2>/dev/null || echo "-1 true 0 0")"
+      PEERS="$(echo "$PROBE" | awk "{print \$1}")"
+      SYNCING="$(echo "$PROBE" | awk "{print \$2}")"
+      BEST_NUM="$(echo "$PROBE" | awk "{print \$3}")"
+      IDX_NUM="$(echo "$PROBE" | awk "{print \$4}")"
       MEM_MB="$(awk "{printf \"%.0f\", \$1/1048576}" /sys/fs/cgroup/memory.current 2>/dev/null || awk "{printf \"%.0f\", \$1/1048576}" /sys/fs/cgroup/memory/memory.usage_in_bytes 2>/dev/null || echo "?")"
-      PEERS="$(echo "$HEALTH" | node -e "const d=JSON.parse(require(\"fs\").readFileSync(0,\"utf8\")); console.log(d.result?.peers ?? -1)" 2>/dev/null || echo -1)"
-      SYNCING="$(echo "$HEALTH" | node -e "const d=JSON.parse(require(\"fs\").readFileSync(0,\"utf8\")); console.log(d.result?.isSyncing ?? true)" 2>/dev/null || echo true)"
-      BEST_NUM="$(echo "$HEAD_H" | node -e "const d=JSON.parse(require(\"fs\").readFileSync(0,\"utf8\")); console.log(parseInt(d.result?.number || \"0x0\", 16))" 2>/dev/null || echo 0)"
-      IDX_NUM="$(echo "$IDX_GQL" | node -e "const d=JSON.parse(require(\"fs\").readFileSync(0,\"utf8\")); console.log(d.data?.block?.height ?? 0)" 2>/dev/null || echo 0)"
       ELAPSED=$(( $(date +%s) - MID_T0 ))
       echo "[podman-gate t=${ELAPSED}s] midnight peers=${PEERS} syncing=${SYNCING} best=${BEST_NUM} indexer=${IDX_NUM} cgroupRAM=${MEM_MB}MB"
       if [ "$SYNCING" = "false" ] && [ "$PEERS" -ge 1 ] && [ "$BEST_NUM" -gt 1000 ] && [ "$IDX_NUM" -ge 1 ]; then
@@ -365,7 +477,6 @@ podman run --rm --userns=keep-id --memory=5g --shm-size=64m \
   '
 
 # If midnight-node took > 2400s (40m) to P2P sync 0->tip, include its ParityDB checkpoint
-# (each Evernode validator will still sync & verify all subsequent blocks live over P2P against local cardano-db-sync!)
 MID_ELAPSED="$(cut -d: -f1 "$BUILD_DIR/midnight-sync-meta.txt" 2>/dev/null || echo 0)"
 MID_BEST="$(cut -d: -f2 "$BUILD_DIR/midnight-sync-meta.txt" 2>/dev/null || echo 0)"
 MID_CHECKPOINT_INCLUDED="false"
@@ -382,7 +493,6 @@ PREFIX="$BUILD_DIR/out/sovereign-mesh-dbsync-preview-${TAG}.tar.gz.part-"
 log "Packing & splitting snapshot archive into <= 1800 MiB chunks..."
 tar -czf - -C "$BUILD_DIR/stage" . | split -b 1800m -d -a 2 - "$PREFIX"
 
-MANIFEST="$BUILD_DIR/out/sovereign-mesh-dbsync-preview-${TAG}-manifest.json"
 node -e '
 const fs = require("fs");
 const crypto = require("crypto");

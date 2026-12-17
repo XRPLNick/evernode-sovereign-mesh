@@ -33,6 +33,7 @@ import {
   CARDANO_ENV_FILES,
   getCardanoNetworkConfig,
   maybeLoadBitcoinAssumeUtxo,
+  normalizeCardanoNodeConfigV1,
 } from "../container/daemons.mjs";
 import { selectRequiredPhase1Packs } from "../container/bootstrap-bundle-daemon.mjs";
 import { resolveSeedIps } from "../container/p2p-spv.mjs";
@@ -398,6 +399,35 @@ test("Phase 1 & Phase 2 local daemon spec builders write bounded configs & verif
     });
     assert.equal(activeRes.alreadyActive, true);
     assert.equal(fs.existsSync(path.join(activeDir, "utxo-snapshot.dat")), false);
+
+    // normalizeCardanoNodeConfigV1 converts IntersectMBO v2 nested config -> flat v1 for cardano-node 11.1.3 & db-sync 13.8.0.0
+    const v1 = normalizeCardanoNodeConfigV1({
+      Version: 2,
+      MinNodeVersion: "11.2.0",
+      Configuration: {
+        Consensus: { ConsensusMode: "GenesisMode" },
+        Network: { ExperimentalProtocolsEnabled: false },
+        Protocol: {
+          ByronGenesisFile: "byron-genesis.json",
+          ShelleyGenesisFile: "shelley-genesis.json",
+          RequiresNetworkMagic: "RequiresMagic",
+        },
+        Storage: {
+          LedgerDB: {
+            Backend: "V2InMemory",
+            QueryBatchSize: 100000,
+            Snapshots: { Interval: 17280, NumOfDiskSnapshots: 2, Offset: 0 },
+          },
+        },
+        Testing: { TestShelleyHardForkAtEpoch: 0 },
+        HermodTracing: { TraceOptionForwarder: { queueSize: 128, maxReconnectDelay: 30 }, TraceOptions: {} },
+      },
+    });
+    assert.equal(v1.ByronGenesisFile, "byron-genesis.json");
+    assert.equal(v1.Protocol, "Cardano");
+    assert.equal(v1.MinNodeVersion, "11.1.0");
+    assert.equal(v1.LedgerDB.Snapshots.SnapshotInterval, 17280);
+    assert.equal(v1.LedgerDB.Snapshots.SlotOffset, 0);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

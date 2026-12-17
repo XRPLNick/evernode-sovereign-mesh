@@ -1015,6 +1015,63 @@ export function buildMidnightIndexerSpec({
 }
 
 /**
+ * Convert IntersectMBO `cardano-config/v2` nested JSON (`Version: 2`, `MinNodeVersion: "11.2.0"`)
+ * into the flat `v1` config JSON expected by `cardano-node 11.1.3` and `cardano-db-sync 13.8.0.0`.
+ */
+export function normalizeCardanoNodeConfigV1(raw) {
+  if (!raw || typeof raw !== "object" || raw.Version !== 2 || !raw.Configuration) {
+    return raw;
+  }
+  const c = raw.Configuration || {};
+  const ldb = c.Storage?.LedgerDB || {};
+  const snap = ldb.Snapshots || {};
+  const tf = c.HermodTracing?.TraceOptionForwarder || {};
+  return {
+    ...(c.Protocol || {}),
+    Protocol: "Cardano",
+    MinNodeVersion: "11.1.0",
+    ConsensusMode: c.Consensus?.ConsensusMode || "GenesisMode",
+    ExperimentalProtocolsEnabled: Boolean(c.Network?.ExperimentalProtocolsEnabled),
+    ...(c.Testing || {}),
+    "LastKnownBlockVersion-Major": 3,
+    "LastKnownBlockVersion-Minor": 1,
+    "LastKnownBlockVersion-Alt": 0,
+    LedgerDB: {
+      Backend: ldb.Backend || "V2InMemory",
+      QueryBatchSize: ldb.QueryBatchSize || 100000,
+      Snapshots: {
+        NumOfDiskSnapshots: snap.NumOfDiskSnapshots ?? 2,
+        SlotOffset: snap.SlotOffset ?? snap.Offset ?? 0,
+        SnapshotInterval: snap.SnapshotInterval ?? snap.Interval ?? 17280,
+      },
+    },
+    TraceOptionForwarder: {
+      connQueueSize: tf.connQueueSize ?? 64,
+      disconnQueueSize: tf.disconnQueueSize ?? tf.queueSize ?? 128,
+      maxReconnectDelay: tf.maxReconnectDelay ?? 30,
+    },
+    TraceOptionMetricsPrefix: c.HermodTracing?.TraceOptionMetricsPrefix || "cardano.node.metrics.",
+    TraceOptionResourceFrequency: c.HermodTracing?.TraceOptionResourceFrequency ?? 1000,
+    TraceOptions: c.HermodTracing?.TraceOptions || {},
+  };
+}
+
+export function normalizeCardanoConfigFileInPlace(configPath) {
+  if (!configPath || !fs.existsSync(configPath)) return false;
+  try {
+    const raw = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    if (raw && raw.Version === 2 && raw.Configuration) {
+      const v1 = normalizeCardanoNodeConfigV1(raw);
+      writeFileIfChanged(configPath, `${JSON.stringify(v1, null, 2)}\n`, 0o644);
+      return true;
+    }
+  } catch {
+    // ignore non-JSON or unreadable config
+  }
+  return false;
+}
+
+/**
  * Ensure official Cardano environment config + genesis JSON files exist in `<dataDir>/config/`.
  * Copies from packaged `cardano-configs/<network>/` first, downloading any missing files from
  * IOG's official `book.play.dev.cardano.org` as fallback.
@@ -1054,9 +1111,13 @@ export async function ensureCardanoEnvConfigs({
       await downloadFn({ url, destPath: dest, timeoutMs: 30000 });
     }
   }
+  const configPath = path.join(cfgDir, "config.json");
+  if (normalizeCardanoConfigFileInPlace(configPath)) {
+    log("info", `Normalized Cardano ${netCfg.network} config.json from schema v2 -> v1 for cardano-node 11.1.3 / db-sync 13.8.0.0`);
+  }
   return {
     cfgDir,
-    configPath: path.join(cfgDir, "config.json"),
+    configPath,
     topologyPath: path.join(cfgDir, "topology.json"),
   };
 }
@@ -1170,6 +1231,7 @@ export function buildCardanoRelaySpec({
   const sock = socketPath || path.join(dataDir, "node.socket");
   const cfg = configPath || path.join(cfgDir, "config.json");
   const topo = topologyPath || path.join(cfgDir, "topology.json");
+  normalizeCardanoConfigFileInPlace(cfg);
   const args = [
     "run",
     "--topology",
@@ -1937,7 +1999,7 @@ export function buildCardanoDbSyncSpec({
     cfgPath,
     pgpassPath,
     env: {
-      PATH: process.env.PATH,
+      PATH: `${path.dirname(binPath || "")}:${process.env.PATH || "/usr/local/bin:/usr/bin:/bin"}`,
       HOME: dbsyncDir,
       PGPASSFILE: pgpassPath,
       PGSSLMODE: "require",
