@@ -1151,11 +1151,39 @@ async function main() {
 
       // 5. Bootstrap local PostgreSQL 16 + cardano-db-sync 13.8.0.0 -> local P2P midnight-node -> loopback indexer-standalone
       if (wantLocalDbSync && !shuttingDown && meshConfig.chains.includes("midnight")) {
+        const cgroupSnap = readCgroupMetrics({ fallbackRssBytes: process.memoryUsage().rss });
+        const hostLimitMb = Number(cgroupSnap?.memoryLimitMb || 0);
+        const quotaKb = Number(sashiVars.DISK_QUOTA_BYTES || 0);
+        const diskQuotaBytes = quotaKb > 0 ? (quotaKb < 10_000_000_000 ? quotaKb * 1024 : quotaKb) : 0;
+        const diskQuotaMb = diskQuotaBytes > 0 ? Math.floor(diskQuotaBytes / 1048576) : 0;
+        if (hostLimitMb > 0 && hostLimitMb < 4500) {
+          bootstrapProgress.cardanoDbSync = {
+            status: "skipped_insufficient_host_ram",
+            requiredRamMb: 4500,
+            hostLimitMb,
+            updatedAt: new Date().toISOString(),
+          };
+          log(
+            "warn",
+            `Skipping local PostgreSQL + cardano-db-sync + Midnight Partner-Chain stack on sub-4.5 GiB container (hostLimitMb=${hostLimitMb} < 4500)`
+          );
+        } else if (diskQuotaMb > 0 && diskQuotaMb < 125000) {
+          bootstrapProgress.cardanoDbSync = {
+            status: "skipped_insufficient_host_disk",
+            requiredDiskMb: 125000,
+            hostDiskQuotaMb: diskQuotaMb,
+            updatedAt: new Date().toISOString(),
+          };
+          log(
+            "warn",
+            `Skipping local PostgreSQL + cardano-db-sync + Midnight Partner-Chain stack on sub-125 GB XFS-quota container (hostDiskQuotaMb=${diskQuotaMb} < 125000)`
+          );
+        } else {
         const midOpts = meshConfig?.chainOptions?.midnight || {};
         const cardanoSocket = path.join(CARDANO_DATA_DIR, "node.socket");
         bootstrapProgress.cardanoDbSync = { status: "waiting_for_cardano_socket", updatedAt: new Date().toISOString() };
         try {
-          const sockDeadline = Date.now() + 600000;
+          const sockDeadline = Date.now() + 5400000;
           while (!shuttingDown && meshConfig.chains.includes("midnight") && Date.now() < sockDeadline) {
             if (fs.existsSync(cardanoSocket)) break;
             await new Promise((r) => setTimeout(r, 3000));
@@ -1254,6 +1282,7 @@ async function main() {
             updatedAt: new Date().toISOString(),
           };
           log("warn", `Local Cardano DB-Sync + Midnight bootstrap failed: ${err.message}`);
+        }
         }
       }
     } finally {

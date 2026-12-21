@@ -31,7 +31,7 @@
 **Sovereign Mesh** is a modular SDK, CLI, and container runtime for deploying programmable multichain [HotPocket](https://docs.evernode.org/) BFT networks on [Evernode](https://evernode.org/). Declare your chains, validator threshold, host policy, and deterministic application logic in `mesh.json` + `app.cjs` to co-locate independent verifiers across **12 blockchains** with native threshold multisig settlement.
 
 > [!NOTE]
-> **Verified on Evernode Mainnet (`v3.2.0`)** — All **6 Phase 1 native local L1 daemons** (`bitcoind v32.1` Mainnet pruned, `a16z/helios v0.12.2`, `cardano-node 11.1.3` Ouroboros relay, `stellar-core v30.0.0` Pubnet SCP watcher, Midnight `indexer-standalone` / `midnight-node`, `xahaud 2026.12.7`) reached HotPocket BFT quorum with zero remote RPC fallbacks and settled live `2-of-3` multisig transactions ([VALIDATION_PHASE1_LOCAL_DAEMONS_MAINNET.md](VALIDATION_PHASE1_LOCAL_DAEMONS_MAINNET.md)), alongside a 5-host `4-of-5` (`80%`) BFT proof across all **12 chains** ([VALIDATION_12CHAINS_MAINNET.md](VALIDATION_12CHAINS_MAINNET.md)).
+> **Verified on Evernode Mainnet (`v3.3.0`)** — All **6/6 Phase 1 native local L1 daemons** completed with **zero compromises and zero external RPC fallbacks**: **Bitcoin Core `v32.1`** Mainnet Genesis `#0 → Tip` (`-assumevalid=0`, `autoAssumeUtxo: false`), **`a16z/helios v0.12.2`**, **`cardano-node 11.1.3`** Ouroboros relay, **`stellar-core v30.0.0`** Pubnet SCP watcher, a self-contained 5-process **Midnight** stack (`PostgreSQL 16` + `cardano-db-sync 13.8` + `midnight-node 2.1.300` + loopback `indexer-standalone 4.4.200`), and **`xahaud 2026.12.7`** reached HotPocket BFT quorum and settled 6 live `2-of-3` multisig transactions ([VALIDATION_PHASE1_LOCAL_DAEMONS_MAINNET.md](VALIDATION_PHASE1_LOCAL_DAEMONS_MAINNET.md)), alongside a 5-host `4-of-5` (`80%`) BFT proof across all **12 chains** ([VALIDATION_12CHAINS_MAINNET.md](VALIDATION_12CHAINS_MAINNET.md)).
 
 ## Architecture
 
@@ -50,8 +50,8 @@ Each validator runs only the local daemons and cryptographic verifiers declared 
 | Capability | Design |
 |---|---|
 | **Declarative Mesh SDK** | Define chains, validator count, BFT threshold, host policy, and deterministic `defineMeshApp` handlers with built-in replay guards. |
-| **Co-Located L1 Daemons** | Runs upstream **Bitcoin Core `v32.1`**, **`a16z/helios v0.12.2`**, **`cardano-node 11.1.3` + Mithril**, **`stellar-core v30.0.0`**, **Midnight node/indexer**, and **`xahaud 2026.12.7`** locally. |
-| **Selective Footprint** | Starts daemons strictly for enabled chains — `< 1.5 GB` for 3-chain light meshes, `~2.4–4.2 GB` RSS for 3-daemon local cohorts on `5 GiB` public hosts (`10.83 GB` RSS all 6 local daemons on pinned `>=16 GB` hosts). |
+| **Co-Located L1 Daemons** | Runs upstream **Bitcoin Core `v32.1`** (`-assumevalid=0`), **`a16z/helios v0.12.2`**, **`cardano-node 11.1.3`**, **`stellar-core v30.0.0`**, **Midnight** (`Postgres 16` + `db-sync 13.8` + `midnight-node 2.1.300` + loopback `indexer`), and **`xahaud 2026.12.7`** locally. |
+| **Selective Footprint** | Starts daemons strictly for enabled chains — `< 1.5 GB` for light meshes, `~1.5–4.3 GB` RSS per cohort inside `5 GiB` public cgroups (`>= 125 GB` disk for archive-canonical Midnight Preview; `>= 16–24 GB` RAM / `>= 185 GB` disk for all 6 simultaneously). |
 | **Non-Custodial MultiSig** | Native `M-of-N` transaction codecs for **XRPL**, **Xahau**, **Stellar**, and **Algorand** using validator HotPocket Ed25519 keys. |
 | **Public & Pinned Hosts** | Enforces IP, `/16`, domain, and BGP ASN diversity in `public` mode, or locks multi-org consortium hosts in `pinned` mode. |
 | **Zero-Registry Bundles** | Deploys SHA-256-verified Linux binaries directly to Sashimono hosts with deadlock-free `20% → 60% → 80%` quorum activation. |
@@ -62,8 +62,8 @@ Mix any combination of the **12 built-in adapters** in [`adapters/`](adapters/) 
 
 | Engine | Chains | Verification & Settlement |
 |---|---|---|
-| **Pruned Full Nodes & Relays** | **Bitcoin** · **Cardano** | Co-located Bitcoin Core `v32.1` Mainnet (`-prune=550` + `AssumeUTXO`) and `cardano-node 11.1.3` Ouroboros P2P relay (or Mithril STM light mode) |
-| **Light Clients & Local Watchers** | **Ethereum** · **Stellar** · **Midnight** · **Xahau** | Co-located `a16z/helios v0.12.2` (BLS + MPT), `stellar-core v30.0.0` SQLite SCP watcher, Midnight `indexer-standalone` / `midnight-node`, and `xahaud 2026.12.7` · `Stellar` & `Xahau` MultiSig |
+| **Pruned Full Nodes & Relays** | **Bitcoin** · **Cardano** | Co-located Bitcoin Core `v32.1` Mainnet (`-prune=550 -assumevalid=0`, Genesis `#0 → Tip`) and `cardano-node 11.1.3` Ouroboros P2P relay |
+| **Light Clients & Local Watchers** | **Ethereum** · **Stellar** · **Midnight** · **Xahau** | Co-located `a16z/helios v0.12.2` (BLS + MPT), `stellar-core v30.0.0` SQLite SCP watcher, self-contained Midnight Partner-Chain stack (`Postgres 16 + db-sync + midnight-node + loopback indexer`), and `xahaud 2026.12.7` · `Stellar` & `Xahau` MultiSig |
 | **Direct TCP P2P SPV** | **Litecoin** · **Dogecoin** | Zero-HTTP peer wire `getheaders` with local `scrypt` PoW and Dogecoin `CAuxPow` Merkle proofs (or optional local daemons) |
 | **Header & Finalized Quorum** | **Zcash** · **XRPL** · **Algorand** · **Solana** | Equihash `(200,9)` PoW, UNL / finalized-slot quorum (or optional `rippled`/`algod`/`zebrad`) · `XRPL` & `Algorand` MultiSig |
 
@@ -108,7 +108,7 @@ node cli/sovereign-mesh.mjs deploy --config mesh.json --bundle             # Dep
 
 | Guide | Topics |
 |---|---|
-| [Phase 1 Local Daemons Proof](VALIDATION_PHASE1_LOCAL_DAEMONS_MAINNET.md) · [Benchmarks](BENCHMARKS_PHASE1_LOCAL_DAEMONS_MAINNET.md) | Live `v3.2.0` Evernode Mainnet validation across all 6 co-located native L1 daemons, public TX hashes, and memory audit |
+| [Phase 1 Local Daemons Proof](VALIDATION_PHASE1_LOCAL_DAEMONS_MAINNET.md) · [Benchmarks](BENCHMARKS_PHASE1_LOCAL_DAEMONS_MAINNET.md) | Live `v3.3.0` zero-compromise Evernode Mainnet validation across all 6 co-located native L1 daemons + Midnight Partner-Chain stack, 6 public TX hashes, and memory/disk audit |
 | [12-Chain Mainnet Proof](VALIDATION_12CHAINS_MAINNET.md) · [Benchmarks](BENCHMARKS_12CHAINS_MAINNET.md) | Live 5-host `v3.1.0` validation across all 12 chains, public TX hashes, and RAM/disk telemetry |
 | [5-Host Bitcoin Proof](PROOF_5HOST_MAINNET.md) · [5-Host Benchmarks](BENCHMARKS_5HOST_MAINNET.md) | `100%` `-assumevalid=0` Bitcoin Signet sync, host outage/recovery drills, and replay rejection |
 | [Trust & Security](TRUST_AND_SECURITY.md) | Per-chain cryptography, residual trust boundaries, and `public` vs `pinned` host threat model |

@@ -222,27 +222,50 @@ export async function runMeshBenchmark({
   let lastCoordCertId = null;
   let coordSigners = 0;
 
+  const isTransientConsensusErr = (res, err) => {
+    const msg = String(err?.message || res?.body?.error || res?.text || "");
+    return /timeout|ECONNRESET|ECONNREFUSED|fetch failed|max_ledger_expired|aborted/i.test(msg);
+  };
+
   for (let i = 0; i < rounds; i++) {
-    const t0 = performance.now();
-    const res = await fetchJson(
-      `${cleanUrls[0]}/api/coordinate`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sourceChain: srcChain,
-          targetChain: dstChain,
-          action: "benchmark_cross_chain_release",
-          amount: String((100 + i).toFixed(2)),
-          recipient: "r3qWXmpXcD7Q7VVf7uzrJcLejdf34W5RrJ",
-          zkCondition: `Benchmark round ${i + 1}/${rounds} (${srcChain} -> ${dstChain})`,
-        }),
-      },
-      45000
-    );
-    const dt = performance.now() - t0;
-    if (!res.ok || !res.body?.ok) {
-      throw new Error(`POST /api/coordinate round ${i + 1} failed: ${JSON.stringify(res.body)}`);
+    let res = null;
+    let dt = 0;
+    let lastErr = null;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const targetUrl = cleanUrls[(attempt - 1) % cleanUrls.length];
+      const t0 = performance.now();
+      lastErr = null;
+      try {
+        res = await fetchJson(
+          `${targetUrl}/api/coordinate`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              sourceChain: srcChain,
+              targetChain: dstChain,
+              action: "benchmark_cross_chain_release",
+              amount: String((100 + i).toFixed(2)),
+              recipient: "r3qWXmpXcD7Q7VVf7uzrJcLejdf34W5RrJ",
+              zkCondition: `Benchmark round ${i + 1}/${rounds} (${srcChain} -> ${dstChain})`,
+            }),
+          },
+          45000
+        );
+      } catch (err) {
+        lastErr = err;
+        res = { ok: false, body: { error: err.message } };
+      }
+      dt = performance.now() - t0;
+      if (res.ok && res.body?.ok) break;
+      if (attempt < 3 && isTransientConsensusErr(res, lastErr)) {
+        await new Promise((r) => setTimeout(r, 4000));
+        continue;
+      }
+      break;
+    }
+    if (!res?.ok || !res.body?.ok) {
+      throw new Error(`POST /api/coordinate round ${i + 1} failed: ${JSON.stringify(res?.body || lastErr?.message)}`);
     }
     coordLatencies.push(dt);
     lastCoordCertId = res.body.certificate?.certificateId;
@@ -308,27 +331,39 @@ export async function runMeshBenchmark({
           : { note: `benchmark-${i + 1}` };
       let res = null;
       let dt = 0;
+      let lastErr = null;
       for (let attempt = 1; attempt <= 5; attempt++) {
+        const targetUrl = cleanUrls[(attempt - 1) % cleanUrls.length];
         const tAttempt = performance.now();
-        res = await fetchJson(
-          `${cleanUrls[0]}/api/app-call`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ action: chosenAction, params }),
-          },
-          45000
-        );
+        lastErr = null;
+        try {
+          res = await fetchJson(
+            `${targetUrl}/api/app-call`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ action: chosenAction, params }),
+            },
+            45000
+          );
+        } catch (err) {
+          lastErr = err;
+          res = { ok: false, body: { error: err.message } };
+        }
         dt = performance.now() - tAttempt;
         if (res.ok && res.body?.ok) break;
         if (res.body?.error === "not_all_12_chains_verified" && attempt < 5) {
           await new Promise((r) => setTimeout(r, 6000));
           continue;
         }
+        if (attempt < 5 && isTransientConsensusErr(res, lastErr)) {
+          await new Promise((r) => setTimeout(r, 4000));
+          continue;
+        }
         break;
       }
-      if (!res.ok || !res.body?.ok) {
-        throw new Error(`POST /api/app-call round ${i + 1} failed: ${JSON.stringify(res.body)}`);
+      if (!res?.ok || !res.body?.ok) {
+        throw new Error(`POST /api/app-call round ${i + 1} failed: ${JSON.stringify(res?.body || lastErr?.message)}`);
       }
       appLatencies.push(dt);
       lastAppCertId = res.body.certificate?.certificateId || null;

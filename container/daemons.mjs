@@ -1235,6 +1235,21 @@ export function buildCardanoRelaySpec({
   const cfg = configPath || path.join(cfgDir, "config.json");
   const topo = topologyPath || path.join(cfgDir, "topology.json");
   normalizeCardanoConfigFileInPlace(cfg);
+  if (netCfg.network !== "mainnet" && fs.existsSync(cfg)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(cfg, "utf8"));
+      if (parsed?.LedgerDB?.Snapshots && typeof parsed.LedgerDB.Snapshots === "object") {
+        parsed.LedgerDB.Snapshots.NumOfDiskSnapshots = 1;
+        parsed.LedgerDB.Snapshots.SnapshotInterval = Math.max(
+          86400,
+          Number(parsed.LedgerDB.Snapshots.SnapshotInterval || 0)
+        );
+        writeFileIfChanged(cfg, `${JSON.stringify(parsed, null, 2)}\n`, 0o644);
+      }
+    } catch {
+      // ignore non-JSON or unreadable config
+    }
+  }
   const args = [
     "run",
     "--topology",

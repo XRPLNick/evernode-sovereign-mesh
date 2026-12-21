@@ -1,25 +1,25 @@
-# Evernode Sovereign Mesh v3.2 — Live Evernode Mainnet Phase 1 Local Daemons Benchmarks
+# Evernode Sovereign Mesh v3.3 — Live Evernode Mainnet Zero-Compromise Phase 1 Benchmarks
 
-All figures below were measured empirically on a live **3-host independent Evernode Mainnet HotPocket BFT cluster** (3 distinct BGP ASNs, 66% BFT, `roundtimeMs=4000`) across both selective-cohort stages covering all 6 native Phase 1 L1 daemons (`bitcoind v32.1`, `a16z/helios v0.12.2`, `cardano-node 11.1.3`, `stellar-core v30.0.0`, `indexer-standalone v4.4.200-rc.1`, and `xahaud 2026.12.7`).
+All figures below were measured empirically on a live **3-host independent Evernode Mainnet HotPocket BFT cluster** (3 distinct BGP ASNs, 66% BFT, `roundtimeMs=4000`) across all 3 selective-cohort stages covering all 6 Phase 1 local L1 daemons + self-contained Midnight Partner-Chain stack (`bitcoind v32.1` Genesis `#0->Tip` `-assumevalid=0`, `a16z/helios v0.12.2`, `xahaud 2026.12.7`, `stellar-core v30.0.0`, `cardano-node 11.1.3`, portable `PostgreSQL 16` + `cardano-db-sync 13.8.0.0`, `midnight-node 2.1.300`, and loopback `indexer-standalone 4.4.200`).
 
 ## Test Environment
-- **Measured At:** `2026-12-16T21:59:26.203Z`
-- **Orchestrator OS / Arch:** `linux 7.3.8-300.fc45.x86_64 (x64)` (`v26.13.0`)
+- **Measured At:** `2026-12-21T15:34:12.935Z`
+- **Orchestrator OS / Arch:** `linux 7.3.9-300.fc45.x86_64 (x64)` (`v26.13.0`)
 - **Cluster Topology:** 3 independent Evernode Mainnet Sashimono containers · UNL=3 · Threshold=66% · HotPocket Roundtime=4000 ms
-- **Loaded Custom App:** `phase1-local-daemons-validator`
+- **Loaded Custom App:** `phase1-local-daemons-validator` (`v3.3.0`)
 
 ---
 
-## 1. Per-Chain Live Local Daemon Verification Latency (All 6 Phase 1 Daemons, Zero Remote Fallback)
+## 1. Per-Chain Live Local Daemon Verification Latency (Zero Compromises, Zero Remote Fallback)
 
 | Chain | Stage | Native Local Proof Method | UNL Verified | p50 Poll Latency | Max Poll Latency | Live Verified Anchor Sample |
 | :--- | :-: | :--- | :--- | ---: | ---: | :--- |
-| **bitcoin** | `Stage A` | `bitcoind-v32.1-p2p+assumeutxo+double-sha256-pow` | 2/3 (QUORUM OK) | 19 ms | 13688 ms | `height=980460, headers=980460, peers=11, pow=true` |
-| **ethereum** | `Stage A` | `helios-v0.12.2-bls12-381-sync-committee+mpt-proof` | 3/3 (QUORUM OK) | 59 ms | 174 ms | `block=26645721, finalized=26645649, depositEth=94679639.6519, mpt=true` |
-| **xahau** | `Stage A` | `xahaud-local-p2p-unl-validated-ledger` | 3/3 (QUORUM OK) | 10 ms | 14 ms | `ledger=27892527, local=true, sources=1/1` |
-| **cardano** | `Stage B` | `cardano-node-v11.1.3-ouroboros-p2p-relay+mithril-spo-stm` | 3/3 (QUORUM OK) | 208 ms | 414 ms | `epoch=1513, cert=ffac4687137248…` |
-| **stellar** | `Stage B` | `stellar-core-local-scp-p2p-watcher` | 2/3 (QUORUM OK) | 6 ms | 729 ms | `seq=66033251, local=true, sources=1/1` |
-| **midnight** | `Stage B` | `midnight-local-sqlite-indexer+scale-blake2b256` | 3/3 (QUORUM OK) | 1040 ms | 1085 ms | `height=572697, local=false, sources=1/2` |
+| **bitcoin** | `Stage A` | `bitcoind-v32.1-p2p+full-sync+assumevalid=0+genesis-validated+double-sha256-pow` | 2/3 (QUORUM OK) | 10 ms | 5305 ms | `height=981022, headers=981022, peers=10, pow=true` |
+| **ethereum** | `Stage A` | `helios-v0.12.2-bls12-381-sync-committee+mpt-proof` | 3/3 (QUORUM OK) | 43 ms | 194 ms | `block=26676665, finalized=26676581, depositEth=94863192.8644, mpt=true` |
+| **xahau** | `Stage A` | `xahaud-local-p2p-unl-validated-ledger` | 3/3 (QUORUM OK) | 7 ms | 26 ms | `ledger=27977116, local=true, sources=1/1` |
+| **stellar** | `Stage B` | `stellar-core-local-scp-p2p-watcher` | 3/3 (QUORUM OK) | 36 ms | 90 ms | `seq=66108339, local=true, sources=1/1` |
+| **cardano** | `Stage C` | `cardano-node-v11.1.3-ouroboros-p2p-relay+mithril-spo-stm` | 3/3 (QUORUM OK) | 208 ms | 291 ms | `epoch=1518, cert=5ee320d427dbf6…` |
+| **midnight** | `Stage C` | `midnight-node-v2.1.300+cardano-dbsync+indexer-local-sqlite` | 2/3 (QUORUM OK) | 29 ms | 108 ms | `height=640117, local=true, sources=1/1` |
 
 ---
 
@@ -27,46 +27,43 @@ All figures below were measured empirically on a live **3-host independent Evern
 
 | Stage & Operation (3 live rounds) | Signers | Min | p50 | p95 | Max | Avg | Replicated All Hosts? |
 | :--- | :-: | ---: | ---: | ---: | ---: | ---: | :-: |
-| Stage A `POST /api/coordinate` (`bitcoin, ethereum, xahau`) | 2/3 | 11912.8 ms | 12214.6 ms | 15961.8 ms | 15961.8 ms | 13363.1 ms | **YES** (`3ad6891bddf1b9d0342bb039`) |
-| Stage A `POST /api/app-call` (`attest_phase1_local_daemons`) | 3/3 | 12216.6 ms | 15976.6 ms | 16034.4 ms | 16034.4 ms | 14742.6 ms | **YES** (`1fd7e9cc1ee10331b0d2f166`) |
-| Stage B `POST /api/coordinate` (`cardano, stellar, midnight`) | 2/3 | 11939.5 ms | 11942.8 ms | 13129.9 ms | 13129.9 ms | 12337.4 ms | **YES** (`76aa1248ea4426feebb8114b`) |
-| Stage B `POST /api/app-call` (`attest_phase1_local_daemons`) | 3/3 | 12005.3 ms | 12216.6 ms | 15948.6 ms | 15948.6 ms | 13390.2 ms | **YES** (`9638362e47b7e8b5f8b2f393`) |
+| Stage A `POST /api/coordinate` (`bitcoin, ethereum, xahau`) | 2/3 | 11869 ms | 12132.7 ms | 15262.3 ms | 15262.3 ms | 13088 ms | **YES** (`40436a670bc8460747cc1957`) |
+| Stage A `POST /api/app-call` (`attest_phase1_local_daemons`) | 3/3 | 11908.7 ms | 12041 ms | 12170.1 ms | 12170.1 ms | 12039.9 ms | **YES** (`a791d5e1c6ccd76b28fea4f4`) |
+| Stage B `POST /api/coordinate` (`stellar, ethereum, xahau`) | 3/3 | 15793.2 ms | 15832 ms | 19036.3 ms | 19036.3 ms | 16887.2 ms | **YES** (`16a567a1adde74a4011dfa2e`) |
+| Stage B `POST /api/app-call` (`attest_phase1_local_daemons`) | 3/3 | 16209.9 ms | 16230.1 ms | 19826.2 ms | 19826.2 ms | 17422.1 ms | **YES** (`45fd32e4c0b451aba0d9a46b`) |
+| Stage C `POST /api/coordinate` (`cardano, midnight, ethereum`) | 3/3 | 13503.9 ms | 16126.6 ms | 20084.7 ms | 20084.7 ms | 16571.7 ms | **YES** (`21851177051e9fd8d7cd4c40`) |
+| Stage C `POST /api/app-call` (`attest_phase1_local_daemons`) | 3/3 | 19994.1 ms | 20514.7 ms | 24095.3 ms | 24095.3 ms | 21534.7 ms | **YES** (`6b4fe538da90c1922318b405`) |
 
 ---
 
-## 3. Container Memory & Persistent Disk Footprint
+## 3. Container Memory & Persistent Disk Footprint (Three-Stage Public Host Fit)
 
-### Stage A (`bitcoin` Mainnet Pruned + `ethereum` Helios + `xahau` `xahaud`)
-
-| Validator Container | HotPocket LCL | cgroup Total | cgroup Peak | Anon Heap | File Page Cache | Kernel | Sum Process VmRSS | Persistent Disk (`/contract/mesh`) |
-| :--- | :-: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `phase1-full-local-daemons-1` | #3736 | 5087.1 MB | 5186.2 MB | 2536.6 MB | 2238.8 MB | 301.8 MB | 4083.8 MB | 57576.6 MB |
-| `phase1-full-local-daemons-2` | #3735 | 11898.2 MB | 11968 MB | 3356.5 MB | 8079.4 MB | 458 MB | 7568 MB | 61246.9 MB |
-| `phase1-full-local-daemons-3` | #3736 | 5104.5 MB | 5181.4 MB | 1324.9 MB | 3430.3 MB | 282.5 MB | 3706.6 MB | 57116.8 MB |
-| **Average per Validator** | — | **7363.3 MB** | — | **2406 MB** | **4582.8 MB** | — | **5119.5 MB** | **58646.8 MB** |
-
-### Stage B (`cardano` Relay 11.1.3 + `stellar` Core v30 Pubnet + `midnight` SQLite Indexer)
+### Stage A (`bitcoin` Mainnet Genesis `#0->Tip` `-assumevalid=0` + `ethereum` Helios + `xahau` `xahaud`)
 
 | Validator Container | HotPocket LCL | cgroup Total | cgroup Peak | Anon Heap | File Page Cache | Kernel | Sum Process VmRSS | Persistent Disk (`/contract/mesh`) |
 | :--- | :-: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `phase1-full-local-daemons-1` | #3579 | 4935.9 MB | 5186.2 MB | 2299.5 MB | 2297.3 MB | 277.9 MB | 2453.4 MB | 56919.5 MB |
-| `phase1-full-local-daemons-2` | #3581 | 11523.6 MB | 11968 MB | 6634.8 MB | 4502.6 MB | 384.4 MB | 6800.4 MB | 60094 MB |
-| `phase1-full-local-daemons-3` | #3580 | 5117.4 MB | 5181.4 MB | 2822.7 MB | 1962 MB | 282.1 MB | 2952.6 MB | 56801.9 MB |
-| **Average per Validator** | — | **7192.3 MB** | — | **3919 MB** | **2920.6 MB** | — | **4068.8 MB** | **57938.5 MB** |
+| `phase1-full-local-daemons-2` | #67890 | 5097.4 MB | 5184 MB | 2962.8 MB | 1979.9 MB | 142 MB | 4287.3 MB | 21723.8 MB |
+| `phase1-full-local-daemons-3` | #67891 | 3716.9 MB | 3872.6 MB | 2243.4 MB | 1332.1 MB | 122.4 MB | 2782 MB | 21400 MB |
+| `phase1-full-local-daemons-1` | #67892 | 5120.9 MB | 5179.6 MB | 1388.9 MB | 3593.2 MB | 94.8 MB | 5001.8 MB | 19152.8 MB |
+| **Average per Validator** | — | **4645.1 MB** | — | **2198.4 MB** | **2301.7 MB** | — | **4023.7 MB** | **20758.9 MB** |
 
-### Measured Single-Container All-6 Concurrent Daemon Footprint (`evr001.blocknodes.uk`, 12 GiB Cgroup)
+### Stage B (`stellar` Core `v30.0.0` Pubnet + `ethereum` Helios + `xahau` `xahaud`)
 
-| Co-Located Process / Component | Measured Process VmRSS | Persistent On-Disk State |
-| :--- | ---: | ---: |
-| `stellar-core v30.0.0` (Pubnet SQLite SCP Watcher) | 4.32 GB | 25.5 GB (BucketList) |
-| `bitcoind v32.1` (Mainnet `-prune=550` + `AssumeUTXO`) | 2.28 GB | 13.1–13.9 GB (UTXO chainstate + pruned blocks) |
-| `xahaud 2026.12.7` (Mainnet NuDB `online_delete=256`) | 2.18 GB | 1.0–2.0 GB (NuDB) |
-| `cardano-node 11.1.3` (Preview Ouroboros Relay + Mithril) | 1.74 GB | 16.0 GB (ImmutableDB + Ledger) |
-| `indexer-standalone v4.4.200-rc.1` (Midnight SQLite + GraphQL) | 0.16 GB | 0.3 GB (SQLite) |
-| `helios v0.12.2` + `hpcore` + `supervisor.mjs` | 0.16 GB | ~1.7 GB (binaries + logs + HotPocket state) |
-| **Simultaneous All-6 Total** | **10.83 GB RSS (11.85 GB cgroup)** | **~58.6 GB** |
+| Validator Container | HotPocket LCL | cgroup Total | cgroup Peak | Anon Heap | File Page Cache | Kernel | Sum Process VmRSS | Persistent Disk (`/contract/mesh`) |
+| :--- | :-: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `phase1-full-local-daemons-1` | #68273 | 5109.1 MB | 5188.6 MB | 3372.3 MB | 1531.2 MB | 131.5 MB | 3620.8 MB | 45683.2 MB |
+| `phase1-full-local-daemons-2` | #68274 | 5037.8 MB | 5184.3 MB | 3985.9 MB | 751.8 MB | 159.5 MB | 4133.9 MB | 48577.1 MB |
+| `phase1-full-local-daemons-3` | #68272 | 3665.6 MB | 3887.4 MB | 2436.8 MB | 1110.1 MB | 104.3 MB | 2752.1 MB | 48133.7 MB |
+| **Average per Validator** | — | **4604.2 MB** | — | **3265 MB** | **1131 MB** | — | **3502.3 MB** | **47464.7 MB** |
 
-> Because public Evernode Sashimono `v1.0.0` hosts cap container parent cgroups at `5.0 GiB` (`5,120 MiB`), running 3-daemon selective cohorts fits cleanly inside public hosts without swap thrashing, while simultaneous all-6 co-location requires `--mode pinned` hosts with `>= 16 GB` unthrottled container cgroups.
+### Stage C (`cardano` Relay `11.1.3` + Local Postgres 16 + `cardano-db-sync 13.8.0.0` + `midnight-node 2.1.300` + Loopback `indexer-standalone 4.4.200` + `ethereum` Helios)
+
+| Validator Container | HotPocket LCL | cgroup Total | cgroup Peak | Anon Heap | File Page Cache | Kernel | Sum Process VmRSS | Persistent Disk (`/contract/mesh`) |
+| :--- | :-: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `phase1-full-local-daemons-1` | #76371 | 4929.2 MB | 5188.6 MB | 2579.5 MB | 2035.5 MB | 292.5 MB | 1690.6 MB | 115260.1 MB |
+| `phase1-full-local-daemons-3` | #76371 | 3667.7 MB | 3887.6 MB | 2525.3 MB | 823.5 MB | 298.7 MB | 1493.4 MB | 116097.7 MB |
+| `phase1-full-local-daemons-2` | #76372 | 5044.9 MB | 5184.3 MB | 1701.9 MB | 3036.8 MB | 301.3 MB | 1795.9 MB | 113136.3 MB |
+| **Average per Validator** | — | **4547.3 MB** | — | **2268.9 MB** | **1965.3 MB** | — | **1660 MB** | **114831.4 MB** |
 
 ---
 
@@ -74,7 +71,7 @@ All figures below were measured empirically on a live **3-host independent Evern
 
 | Cryptographic Operation | Time / Op | Throughput |
 | :--- | ---: | ---: |
-| Bitcoin 80-byte raw header double-SHA256 + compact `nBits` PoW | 9.71 µs | 103,033 ops/s |
-| Midnight Substrate SCALE + RFC-7693 Blake2b-256 header verification | 51.09 µs | 19,572 ops/s |
-| Stellar raw binary XDR `LedgerHeader` SHA-256 verification | 1.75 µs | 572,089 ops/s |
-| HotPocket Ed25519 sign + verify pair | 128.95 µs | 7,755 ops/s |
+| Bitcoin 80-byte raw header double-SHA256 + compact `nBits` PoW | 22.84 µs | 43,790 ops/s |
+| Midnight Substrate SCALE + RFC-7693 Blake2b-256 header verification | 39.64 µs | 25,228 ops/s |
+| Stellar raw binary XDR `LedgerHeader` SHA-256 verification | 1.46 µs | 684,737 ops/s |
+| HotPocket Ed25519 sign + verify pair | 123.96 µs | 8,067 ops/s |

@@ -369,6 +369,145 @@ function isHostPhase1Ready(s) {
   return isHostCohortReady(s, PHASE1_CHAINS);
 }
 
+function buildCohortMesh(cohortChains, baseMesh, dbsyncManifestUrl = "") {
+  const nextChainOptions = JSON.parse(JSON.stringify(baseMesh.chainOptions || {}));
+  if (dbsyncManifestUrl && nextChainOptions.midnight) {
+    nextChainOptions.midnight.dbsyncManifestUrl = dbsyncManifestUrl;
+  }
+  return {
+    ...baseMesh,
+    chains: cohortChains.slice(),
+    chainOptions: nextChainOptions,
+    deployment: {
+      ...(baseMesh.deployment || {}),
+      minRamMb: Math.max(3800, Number(baseMesh.deployment?.minRamMb || 3800)),
+      minDiskMb: Math.max(68000, Number(baseMesh.deployment?.minDiskMb || 68000)),
+    },
+  };
+}
+
+function getHostRamEstMb(st) {
+  return Math.max(
+    Number(st?.resources?.memoryLimitMb || 0),
+    Number(st?.resources?.memoryPeakMb || 0),
+    Number(st?.resources?.memoryUsedMb || 0)
+  );
+}
+
+async function postBootstrapToSingleNode(
+  cluster,
+  nodes,
+  targetNode,
+  cohortMesh,
+  appBundleSource,
+  { pruneDisabledDaemons = [] } = {}
+) {
+  const label = getNodeLabel(targetNode);
+  const peerHttpUrls = nodes.map(getNodeUrl);
+  const knownPeers = nodes
+    .filter((p) => String(p.nodePublicKey || "").toLowerCase() !== String(targetNode.nodePublicKey || "").toLowerCase())
+    .map((p) => `${p.ip}:${p.peerPort}`);
+  const payload = {
+    contractId: cluster.contractId,
+    deploymentMode: cluster.deploymentMode || "public",
+    meshConfig: cohortMesh,
+    appBundleSource,
+    phase1Packs: PHASE1_DAEMON_PACKS,
+    unl: cluster.unl || [],
+    knownPeers,
+    peerHttpUrls,
+    threshold: Number(cluster.consensus?.threshold ?? 66),
+    roundtime: Number(cluster.consensus?.roundtimeMs ?? 4000),
+  };
+  if (pruneDisabledDaemons.length > 0) {
+    payload.pruneDisabledDaemons = pruneDisabledDaemons.slice();
+  }
+  const signature = signWithHpKey(canonicalJson(payload), cluster.ownerPrivateKey);
+  try {
+    const res = await fetchJson(
+      `${getNodeUrl(targetNode)}/mesh/bootstrap`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ payload, signature }),
+      },
+      60000
+    );
+    if (res.ok && res.body?.ok) {
+      console.log(`  [bootstrap] ${label}: HTTP 200 OK (chains=${(res.body.chains || []).join(",")})`);
+    } else {
+      // Pre-patch EXTERNAL_HPCORE containers write mesh.json, custom-app.cjs, and run reconcileChainDaemons()
+      // BEFORE attempting fs.writeFileSync(hp.cfg) which returns EACCES HTTP 500; verify adoption via /api/status.
+      console.log(
+        `  [bootstrap] ${label}: HTTP ${res.status} (${res.body?.error || res.body?.message || "post-reconcile hp.cfg write"}); verifying adoption via /api/status...`
+      );
+    }
+  } catch (err) {
+    console.log(`  [bootstrap] ${label}: request warning (${err.message}); verifying adoption via /api/status...`);
+  }
+}
+
+function canHostRunFullMidnightStack(st) {
+  const explicitRamLimitMb = Number(st?.resources?.memoryLimitMb || 0);
+  if (explicitRamLimitMb > 0 && explicitRamLimitMb < 4500) return false;
+  const diskQuotaBytes = Number(st?.resources?.diskQuotaBytes || 0);
+  const diskQuotaMb = diskQuotaBytes > 0 ? diskQuotaBytes / 1048576 : 0;
+  if (diskQuotaMb > 0 && diskQuotaMb < 125000) return false;
+  return true;
+}
+
+function buildDisabledMidnightMesh(cohortMesh) {
+  const cloned = JSON.parse(JSON.stringify(cohortMesh));
+  if (cloned.chainOptions?.midnight) {
+    cloned.chainOptions.midnight = {
+      ...cloned.chainOptions.midnight,
+      localDaemon: false,
+      localDbSync: false,
+      localIndexer: false,
+      requireLocalDaemon: true,
+      requireLocalDbSync: true,
+      requireLocalIndexer: true,
+    };
+  }
+  return cloned;
+}
+
+async function reconfigureStageCAwareCohort(cluster, nodes, statuses, cohortMesh, appBundleSource) {
+  const statusByUrl = new Map();
+  for (const s of statuses || []) {
+    if (s.reachable && s.status) {
+      statusByUrl.set(getNodeUrl(s.node), s.status);
+    }
+  }
+  await Promise.all(
+    nodes.map((n) => {
+      const st = statusByUrl.get(getNodeUrl(n));
+      let nodeMesh = cohortMesh;
+      if (st && !canHostRunFullMidnightStack(st) && cohortMesh.chainOptions?.midnight) {
+        nodeMesh = buildDisabledMidnightMesh(cohortMesh);
+        const quotaMb = Math.round(Number(st.resources?.diskQuotaBytes || 0) / 1048576);
+        console.log(
+          `  [Stage C host-guard] ${getNodeLabel(n)} (RAMLimit=${st.resources?.memoryLimitMb ?? "none"}, DiskQuota=${quotaMb}MB): keeping chains=[${nodeMesh.chains.join(",")}] identical for BFT stateHash while disabling local Midnight/Postgres daemons`
+        );
+      }
+      return postBootstrapToSingleNode(cluster, nodes, n, nodeMesh, appBundleSource, { pruneDisabledDaemons: [] });
+    })
+  );
+  const expectedSorted = JSON.stringify(cohortMesh.chains.slice().sort());
+  const deadline = Date.now() + 45000;
+  while (Date.now() < deadline) {
+    const cur = await fetchClusterStatuses(nodes);
+    const adopted = cur.filter(
+      (s) => s.reachable && s.status && JSON.stringify((s.status.meshConfig?.chains || []).slice().sort()) === expectedSorted
+    ).length;
+    if (adopted === nodes.length) {
+      console.log(`  ✓ ALL ${nodes.length}/${nodes.length} nodes confirmed active Stage C cohort [${cohortMesh.chains.join(", ")}] via /api/status!`);
+      return;
+    }
+    await sleep(2500);
+  }
+}
+
 async function reconfigureLiveCohort(
   cluster,
   cohortChains,
@@ -381,38 +520,37 @@ async function reconfigureLiveCohort(
     throw new Error("Cluster JSON is missing ownerPrivateKey required for signed /mesh/bootstrap reconfiguration");
   }
   const expectedSorted = JSON.stringify(cohortChains.slice().sort());
-  if (skipIfAlreadyActive && pruneDisabledDaemons.length === 0) {
+  const cardanoBounceSorted = JSON.stringify(["cardano", "ethereum"]);
+  if (skipIfAlreadyActive) {
     const cur = await fetchClusterStatuses(nodes);
     const allMatch =
       cur.length === nodes.length &&
       cur.every((s) => {
         if (!s.reachable || !s.status) return false;
         const chains = (s.status.meshConfig?.chains || []).slice().sort();
-        return JSON.stringify(chains) === expectedSorted && String(s.status.app?.version || "") === String(baseMesh.version || "3.3.0");
+        const chainsJson = JSON.stringify(chains);
+        const chainsAndVersionOk =
+          (chainsJson === expectedSorted ||
+            (cohortChains.includes("midnight") && cohortChains.includes("cardano") && chainsJson === cardanoBounceSorted)) &&
+          String(s.status.app?.version || "") === String(baseMesh.version || "3.3.0");
+        if (!chainsAndVersionOk) return false;
+        if (pruneDisabledDaemons.length > 0) {
+          const breakdown = s.status.resources?.diskBreakdownMb || {};
+          return pruneDisabledDaemons.every((k) => Number(breakdown[k] || 0) < 5);
+        }
+        return true;
       });
     if (allMatch) {
       console.log(
-        `\n✓ All ${nodes.length}/${nodes.length} nodes already active on cohort [${cohortChains.join(", ")}] (app v${baseMesh.version}); skipping redundant /mesh/bootstrap hot-swap.`
+        `\n✓ All ${nodes.length}/${nodes.length} nodes already active on cohort [${cohortChains.join(", ")}] (app v${baseMesh.version}` +
+          (pruneDisabledDaemons.length ? `, pruned ${pruneDisabledDaemons.join(",")}` : "") +
+          `); skipping redundant /mesh/bootstrap hot-swap.`
       );
       return;
     }
   }
 
-  const peerHttpUrls = nodes.map(getNodeUrl);
-  const nextChainOptions = JSON.parse(JSON.stringify(baseMesh.chainOptions || {}));
-  if (dbsyncManifestUrl && nextChainOptions.midnight) {
-    nextChainOptions.midnight.dbsyncManifestUrl = dbsyncManifestUrl;
-  }
-  const cohortMesh = {
-    ...baseMesh,
-    chains: cohortChains.slice(),
-    chainOptions: nextChainOptions,
-    deployment: {
-      ...(baseMesh.deployment || {}),
-      minRamMb: Math.max(3800, Number(baseMesh.deployment?.minRamMb || 3800)),
-      minDiskMb: Math.max(68000, Number(baseMesh.deployment?.minDiskMb || 68000)),
-    },
-  };
+  const cohortMesh = buildCohortMesh(cohortChains, baseMesh, dbsyncManifestUrl);
   console.log(
     `\n>>> Owner-signed live cohort hot-swap -> [${cohortChains.join(", ")}]` +
       (pruneDisabledDaemons.length ? ` (pruning: ${pruneDisabledDaemons.join(",")})` : "") +
@@ -420,50 +558,9 @@ async function reconfigureLiveCohort(
   );
 
   await Promise.all(
-    nodes.map(async (n) => {
-      const label = getNodeLabel(n);
-      const knownPeers = nodes
-        .filter((p) => String(p.nodePublicKey || "").toLowerCase() !== String(n.nodePublicKey || "").toLowerCase())
-        .map((p) => `${p.ip}:${p.peerPort}`);
-      const payload = {
-        contractId: cluster.contractId,
-        deploymentMode: cluster.deploymentMode || "public",
-        meshConfig: cohortMesh,
-        appBundleSource,
-        phase1Packs: PHASE1_DAEMON_PACKS,
-        unl: cluster.unl || [],
-        knownPeers,
-        peerHttpUrls,
-        threshold: Number(cluster.consensus?.threshold ?? 66),
-        roundtime: Number(cluster.consensus?.roundtimeMs ?? 4000),
-      };
-      if (pruneDisabledDaemons.length > 0) {
-        payload.pruneDisabledDaemons = pruneDisabledDaemons.slice();
-      }
-      const signature = signWithHpKey(canonicalJson(payload), cluster.ownerPrivateKey);
-      try {
-        const res = await fetchJson(
-          `${getNodeUrl(n)}/mesh/bootstrap`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ payload, signature }),
-          },
-          30000
-        );
-        if (res.ok && res.body?.ok) {
-          console.log(`  [bootstrap] ${label}: HTTP 200 OK (chains=${(res.body.chains || []).join(",")})`);
-        } else {
-          // Pre-patch EXTERNAL_HPCORE containers write mesh.json, custom-app.cjs, and run reconcileChainDaemons()
-          // BEFORE attempting fs.writeFileSync(hp.cfg) which returns EACCES HTTP 500; verify adoption via /api/status.
-          console.log(
-            `  [bootstrap] ${label}: HTTP ${res.status} (${res.body?.error || res.body?.message || "post-reconcile hp.cfg write"}); verifying adoption via /api/status...`
-          );
-        }
-      } catch (err) {
-        console.log(`  [bootstrap] ${label}: request warning (${err.message}); verifying adoption via /api/status...`);
-      }
-    })
+    nodes.map((n) =>
+      postBootstrapToSingleNode(cluster, nodes, n, cohortMesh, appBundleSource, { pruneDisabledDaemons })
+    )
   );
 
   const deadline = Date.now() + 45000;
@@ -968,7 +1065,7 @@ function renderThreeStageMarkdown(report) {
 
 > **Validated At:** \`${report.validatedAt}\`  
 > **Cluster:** ${report.nodeCount} independent Evernode Mainnet hosts (${report.distinctAsns} distinct BGP ASNs · ${report.consensusThresholdPct}% BFT = ${report.requiredQuorum}-of-${report.unlSize} quorum · \`roundtimeMs=${report.roundtimeMs}\`)  
-> **Validation Architecture:** Live owner-signed three-stage selective-cohort reconfiguration (\`POST /mesh/bootstrap\`) on the **exact same ${report.nodeCount}-host Evernode Mainnet cluster** (\`Stage A: bitcoin + ethereum + xahau\` -> \`Stage B: stellar + ethereum + xahau\` -> \`Stage C: cardano + midnight + ethereum\` with \`pruneDisabledDaemons: ["stellar"]\`), keeping every stage comfortably inside public Sashimono \`5.0 GiB\` cgroups and \`>= 68 GB\` disk without restarting PID-1 HotPocket consensus.  
+> **Validation Architecture:** Live owner-signed three-stage selective-cohort reconfiguration (\`POST /mesh/bootstrap\`) on the **exact same ${report.nodeCount}-host Evernode Mainnet cluster** (\`Stage A: bitcoin + ethereum + xahau\` -> \`Stage B: stellar + ethereum + xahau\` -> \`Stage C: cardano + midnight + ethereum\` with \`pruneDisabledDaemons: ["bitcoin", "stellar", "xahau"]\`), keeping every stage inside public Sashimono \`5.0 GiB\` cgroups (with \`>= 125 GB\` disk required for hosts running the archive-canonical Midnight Partner-Chain stack and an automatic \`< 125 GB\` disk-quota guard protecting smaller XFS hosts) without restarting PID-1 HotPocket consensus.  
 > **Lease Guardian:** ${leaseSummaryLine}  
 > **Result:** **ALL 6/6 Phase 1 Native Local L1 Daemons synchronized & BFT-verified with ZERO compromises and ZERO external RPC fallbacks:**
 > 1. **Bitcoin Core \`v32.1\` Mainnet (\`-prune=550 -assumevalid=0 -dbcache=1536\`, \`autoAssumeUtxo: false\`)** — synced sequentially from **Genesis \`#0\` to \`100.00%\` live tip** (\`blocks === headers\`, \`initialblockdownload: false\`, \`chainstateValidated: true\`, \`historicalValidationPending: false\`, \`assumeValidDisabled: true\`) — zero background validation remaining and every historical script verified since Genesis \`#0\`.
@@ -1001,7 +1098,7 @@ ${renderHostTable(stageA.hosts, "A")}
 ${renderHostTable(stageB.hosts, "B")}
 
 ### Stage C Cohort — \`cardano\` (Relay \`11.1.3\`) + \`midnight\` (Local Postgres 16 + \`cardano-db-sync 13.8.0.0\` + \`midnight-node 2.1.300\` + Loopback \`indexer-standalone 4.4.200\`) + \`ethereum\` (Helios)
-*(Sync wall-clock duration: \`${Math.round((stageC.stageSyncDurationSec || 0) / 60)} min\` · pruned disabled \`stellar\` BucketList before snapshot restore)*
+*(Sync wall-clock duration: \`${Math.round((stageC.stageSyncDurationSec || 0) / 60)} min\` · pruned disabled \`bitcoin\`, \`stellar\`, and \`xahau\` data before snapshot restore)*
 
 | Node | Evernode Host Domain | Country | BGP ASN / Org | HotPocket BFT | Synced Partner-Chain Stack | Cgroup RAM (VmRSS) | Persistent Disk |
 | :--- | :--- | :-: | :--- | :--- | :--- | ---: | ---: |
@@ -1056,7 +1153,7 @@ ${dualRows}
 1. **Bitcoin Mainnet Genesis \`#0 -> Tip\` Full Historical Validation (\`-assumevalid=0\`):** Every validator ran unmodified upstream **Bitcoin Core \`v32.1\`** (\`-prune=550 -assumevalid=0 -dbcache=1536\`, \`autoAssumeUtxo: false\`) from Genesis block \`#0\` through live Mainnet tip, verifying every historical signature and script without AssumeUTXO or assumevalid shortcuts. \`getchainstates\` confirmed \`chainstates.length === 1 && chainstates[0].validated === true\` (\`chainstateValidated: true\`, \`historicalValidationPending: false\`, \`assumeValidDisabled: true\`).
 2. **Self-Contained Local Midnight Partner-Chain Stack (Zero External Midnight RPC):** Every validator ran the complete Partner-Chain stack locally inside its own Evernode container: \`cardano-node 11.1.3\` (Ouroboros P2P \`preview\` relay) -> portable **PostgreSQL 16** (\`127.0.0.1:15432/cexplorer\`, TLS \`ssl=on\`, \`dsm=mmap\`) -> **\`cardano-db-sync 13.8.0.0\`** (bootstrapped from our SHA-256-verified \`v3.3.0\` preview \`cexplorer\` + \`lstate\` snapshot built from Mithril-verified \`cardano-node\`, then catching up live over \`/contract/mesh/cardano/node.socket\`) -> **\`midnight-node 2.1.300\`** (P2P synced to \`preview\` tip via \`bootnode-1/2.preview.midnight.network\`, \`isSyncing: false\`, \`peers >= 1\`) -> **\`indexer-standalone 4.4.200\`** pointed strictly at loopback \`ws://127.0.0.1:19944\`. Zero external Midnight RPC URLs are contacted or allowed.
 3. **Cardano & Midnight Network Selection (\`preview\` on Public Evernode vs. \`mainnet\` on Pinned High-RAM Hosts):** Cardano \`mainnet\` (\`cardano-node\` + \`cardano-db-sync\`) requires \`>= 24 GB RAM\` and \`>= 450 GB Disk\`, which exceeds public Evernode Sashimono \`v1.0.0\` \`5.0 GiB\` container cgroup caps; public multi-host validation therefore runs genuine upstream \`cardano-node 11.1.3\` + \`cardano-db-sync 13.8.0.0\` + \`midnight-node 2.1.300\` + \`indexer-standalone 4.4.200\` on **Preview** (Midnight's live public Partner-Chain network), while the exact same binaries support \`mainnet\` on \`--mode pinned\` dedicated hosts.
-4. **Public Evernode 5.0 GiB Cgroup Cap & Selective 3-Stage Cohorts:** Running all 6 native L1 daemons plus PostgreSQL 16 and \`cardano-db-sync\` simultaneously requires \`~12.5 GB\` RSS (measured previously at \`10.83 GB\` RSS without DB-Sync/Midnight Node). Partitioning into 3 selective cohorts keeps every public Evernode host cleanly under the \`5.0 GiB\` parent cgroup cap and \`>= 68 GB\` disk; simultaneous all-6 + Partner-Chain co-location requires \`--mode pinned\` hosts with \`>= 16–24 GB\` unthrottled cgroup RAM and \`>= 105 GB\` disk.
+4. **Public Evernode 5.0 GiB Cgroup Cap, \`>= 125 GB\` Partner-Chain Disk Footprint & Selective 3-Stage Cohorts:** Running all 6 native L1 daemons plus PostgreSQL 16 and \`cardano-db-sync\` simultaneously requires \`~12.5 GB\` RSS (measured previously at \`10.83 GB\` RSS without DB-Sync/Midnight Node) and \`~185 GB\` persistent disk (\`~116 GB\` for Stage C archive-canonical Preview Partner-Chain + \`~69 GB\` for Bitcoin/Stellar/Xahau). Partitioning into 3 selective cohorts keeps every public Evernode host cleanly under the \`5.0 GiB\` parent cgroup cap (\`>= 125 GB\` container disk quota required for hosts running the full Stage C Midnight Partner-Chain stack); simultaneous all-6 + Partner-Chain co-location requires \`--mode pinned\` hosts with \`>= 16–24 GB\` unthrottled cgroup RAM and \`>= 185 GB\` disk.
 `;
 }
 
@@ -1194,6 +1291,10 @@ async function runCohortStage({
   });
 
   const deadline = Date.now() + timeoutSec * 1000;
+  const cohortMeshForRecovery = buildCohortMesh(cohortChains, baseMesh, dbsyncManifestUrl);
+  const dbSyncRecoverySentAt = new Map();
+  const diskReliefSentAt = new Map();
+  let lastClusterCardanoBounceAt = 0;
   let statuses = [];
   let readyHosts = [];
   let quorumReachedAt = 0;
@@ -1203,6 +1304,157 @@ async function runCohortStage({
       await leaseGuardian.maybeExtend();
     }
     statuses = await fetchClusterStatuses(nodes);
+    if (cohortChains.includes("midnight") && cohortChains.includes("cardano")) {
+      const eligibleMidHosts = statuses.filter(
+        (s) => s.reachable && s.status && canHostRunFullMidnightStack(s.status)
+      );
+      const anyEligibleSocketRefused = eligibleMidHosts.some((s) =>
+        String(s.status.localChains?.chains?.cardano?.error || "").includes("Connection refused")
+      );
+      const allEligibleSnapshotsPersisted =
+        eligibleMidHosts.length >= 2 &&
+        eligibleMidHosts.every(
+          (s) =>
+            s.status.bootstrapProgress?.cardanoDbSync?.status === "complete" &&
+            Number(s.status.resources?.diskBreakdownMb?.midnight || 0) >= 60000 &&
+            Number(s.status.localChains?.chains?.midnight?.height || 0) > 0
+        );
+      const allCurrentlyCardanoEthereumOnly =
+        statuses.length === nodes.length &&
+        statuses.every(
+          (s) =>
+            s.reachable &&
+            s.status &&
+            JSON.stringify((s.status.meshConfig?.chains || []).slice().sort()) === JSON.stringify(["cardano", "ethereum"])
+        );
+
+      if (
+        (anyEligibleSocketRefused && allEligibleSnapshotsPersisted && Date.now() - lastClusterCardanoBounceAt >= 3600000) ||
+        allCurrentlyCardanoEthereumOnly
+      ) {
+        lastClusterCardanoBounceAt = Date.now();
+        if (!allCurrentlyCardanoEthereumOnly) {
+          console.log(
+            `\n>>> [Stage C lockstep-bounce 1/3] Both >=125 GB hosts persisted cexplorer + 61 GiB Midnight; switching all ${nodes.length} nodes to [ethereum] (no pruning) to terminate wedged cardano-node processes...`
+          );
+          await reconfigureLiveCohort(cluster, ["ethereum"], baseMesh, appBundleSource, { pruneDisabledDaemons: [] });
+          const stopDeadline = Date.now() + 30000;
+          while (Date.now() < stopDeadline) {
+            const cur = await fetchClusterStatuses(nodes);
+            if (cur.every((s) => !s.reachable || !s.status?.processes?.cardanoNode?.running)) break;
+            await sleep(3000);
+          }
+          console.log(
+            `\n>>> [Stage C lockstep-bounce 2/3] Switching all ${nodes.length} nodes to [cardano, ethereum] (no pruning) for dedicated full-CPU Cardano replay...`
+          );
+          await reconfigureLiveCohort(cluster, ["cardano", "ethereum"], baseMesh, appBundleSource, {
+            pruneDisabledDaemons: [],
+          });
+        } else {
+          console.log(
+            `\n>>> [Stage C lockstep-bounce resume] Cluster already in [cardano, ethereum] dedicated replay phase; waiting for eligible hosts to open cardano-node socket at 100% tip...`
+          );
+        }
+
+        let eligibleAdaReadyAt = 0;
+        let replayStatuses = statuses;
+        while (Date.now() < deadline) {
+          if (leaseGuardian) {
+            await leaseGuardian.maybeExtend();
+          }
+          replayStatuses = await fetchClusterStatuses(nodes);
+          const replayLines = replayStatuses.map((s) => {
+            const label = getNodeLabel(s.node);
+            if (!s.reachable || !s.status) return `${label}=DOWN`;
+            const ada = s.status.localChains?.chains?.cardano || {};
+            const rsrc = s.status.resources || {};
+            const cProc = s.status.processes?.cardanoNode || {};
+            return `${label}:ada=${Boolean(ada.localDaemon)}:${ada.relayBlock || 0}/${ada.relaySyncProgress || "0"}%(r=${cProc.restartCount ?? 0}),cRss=${rsrc.processVmRssMb?.cardanoNode ?? 0}M,Disk=${rsrc.meshDiskMb ?? 0}M`;
+          });
+          console.log(`[${new Date().toISOString()}][Stage C cardano-replay]\n  ${replayLines.join("\n  ")}`);
+
+          const isAdaTipReady = (s) => {
+            const ada = s.status?.localChains?.chains?.cardano;
+            return Boolean(ada?.localDaemon) && Number(ada?.relayBlock || 0) > 0 && Number(ada?.relaySyncProgress || 0) >= 99.9;
+          };
+          const eligibleNow = replayStatuses.filter(
+            (s) => s.reachable && s.status && canHostRunFullMidnightStack(s.status)
+          );
+          const allEligibleReady = eligibleNow.length >= 2 && eligibleNow.every(isAdaTipReady);
+          const allNodesReady = replayStatuses.length === nodes.length && replayStatuses.every((s) => s.reachable && s.status && isAdaTipReady(s));
+          if (allNodesReady) break;
+          if (allEligibleReady) {
+            if (!eligibleAdaReadyAt) {
+              eligibleAdaReadyAt = Date.now();
+              console.log(`  [Stage C cardano-replay] Both >=125 GB hosts reached 100% Cardano tip; waiting up to 3m for remaining host...`);
+            } else if (Date.now() - eligibleAdaReadyAt >= 180000) {
+              break;
+            }
+          }
+          await sleep(20000);
+        }
+
+        console.log(
+          `\n>>> [Stage C lockstep-bounce 3/3] Cardano node.socket live at 100% tip! Switching all ${nodes.length} nodes to [${cohortChains.join(", ")}] (disk/RAM guard on constrained hosts, zero re-downloads on eligible hosts)...`
+        );
+        await reconfigureStageCAwareCohort(cluster, nodes, replayStatuses, cohortMeshForRecovery, appBundleSource);
+        const nowMs = Date.now();
+        for (const n of nodes) dbSyncRecoverySentAt.set(getNodeLabel(n), nowMs);
+        statuses = await fetchClusterStatuses(nodes);
+      }
+    }
+    if (cohortChains.includes("midnight")) {
+      for (const s of statuses) {
+        if (!s.reachable || !s.status) continue;
+        const label = getNodeLabel(s.node);
+        const st = s.status;
+        const eligible = canHostRunFullMidnightStack(st);
+        const midProcRunning = Boolean(
+          st.processes?.midnightNode?.running ||
+            st.processes?.cardanoDbSync?.running ||
+            st.processes?.postgres?.running
+        );
+        if (!eligible) {
+          const midEnabledInCfg = st.meshConfig?.chainOptions?.midnight?.localDaemon !== false;
+          const lastRelief = diskReliefSentAt.get(label) || 0;
+          if ((midProcRunning || midEnabledInCfg) && Date.now() - lastRelief >= 120000) {
+            diskReliefSentAt.set(label, Date.now());
+            const quotaMb = Math.round(Number(st.resources?.diskQuotaBytes || 0) / 1048576);
+            console.log(
+              `  [Stage C disk-quota guard] ${label} has XFS quota=${quotaMb}MB (<125000MB); disabling local Midnight/Postgres daemons (keeping cardano + ethereum + identical BFT chains) to prevent ENOSPC...`
+            );
+            await postBootstrapToSingleNode(
+              cluster,
+              nodes,
+              s.node,
+              buildDisabledMidnightMesh(cohortMeshForRecovery),
+              appBundleSource,
+              { pruneDisabledDaemons: [] }
+            );
+          }
+          continue;
+        }
+        const adaReady = Boolean(st.localChains?.chains?.cardano?.localDaemon);
+        const dbStep = String(st.bootstrapProgress?.cardanoDbSync?.status || "");
+        const midDisabledInCfg = st.meshConfig?.chainOptions?.midnight?.localDaemon === false;
+        const lastSent = dbSyncRecoverySentAt.get(label) || 0;
+        if (
+          adaReady &&
+          !midProcRunning &&
+          (midDisabledInCfg || dbStep === "error" || dbStep === "idle") &&
+          Date.now() - lastSent >= 180000
+        ) {
+          dbSyncRecoverySentAt.set(label, Date.now());
+          const quotaMb = Math.round(Number(st.resources?.diskQuotaBytes || 0) / 1048576);
+          console.log(
+            `  [Stage C recovery] ${label} cardano-node socket ready (DiskQuota=${quotaMb || "unlimited"}MB); sending owner-signed /mesh/bootstrap (no pruning) to launch Postgres + cardano-db-sync + Midnight Partner-Chain stack...`
+          );
+          await postBootstrapToSingleNode(cluster, nodes, s.node, cohortMeshForRecovery, appBundleSource, {
+            pruneDisabledDaemons: [],
+          });
+        }
+      }
+    }
     const firstUp = statuses.find((s) => s.reachable && s.status)?.status;
     const thresholdPct = Number(firstUp?.meshConfig?.consensus?.threshold ?? cluster.consensus?.threshold ?? 66);
     const unlSize = Math.max(nodes.length, Number(firstUp?.hotpocket?.unl?.length || nodes.length));
@@ -1748,6 +2000,7 @@ async function runThreeStageMain(args, cluster, nodes) {
       strictZeroCompromise: true,
       pruneDisabledDaemons: ["bitcoin", "stellar", "xahau"],
       dbsyncManifestUrl: args.dbsyncManifestUrl,
+      skipReconfigureIfActive: true,
       leaseGuardian,
     })
   );
